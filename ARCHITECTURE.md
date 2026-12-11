@@ -1,0 +1,643 @@
+# Distributed Code Judge — Target Architecture
+
+This document describes the **target** architecture for evolving the GDG contest judge
+from a single-node system (API + BullMQ worker + Supabase) into a horizontally scalable,
+fault-tolerant distributed backend. Every component below exists to solve a specific
+problem; the "Why" and "Alternatives considered" sections record those decisions, and
+[§4](#4-failure-cases-and-how-the-design-handles-them) lists every failure case the design
+handles.
+
+> **Status:** design / roadmap. The current implementation is described in `Readme`.
+> Phases are tracked in [§9 Roadmap](#9-roadmap).
+
+---
+
+## 1. Goals
+
+| Goal | What it means concretely |
+|---|---|
+| **Horizontal scale** | Run N API instances and N worker nodes against shared infrastructure; throughput grows with node count. |
+| **Coherent results** | Concurrent submissions from many nodes never corrupt a contestant's best score, regardless of ordering or duplicate execution. |
+| **No lost submissions** | An accepted submission is eventually judged (or explicitly marked `FAILED`) even if Redis, a worker, Kafka or a network link fails mid-flight. |
+| **No lost events** | Every judged submission eventually reaches the leaderboard, even if Kafka or a process crashes. |
+| **Deterministic judging** | The same code gets the same verdict and score on any node, under any load. |
+| **Fairness & protection** | One user (or a bot) can't flood the system; overload is rejected explicitly instead of silently growing latency. |
+| **Observability** | Every submission is traceable end-to-end; throughput, latency, lag and failure rates are measurable. |
+
+---
+
+## 2. Architecture Diagram
+
+![Architecture diagram](docs/architecture.png)
+
+**How to read it:**
+- Solid arrows are the normal path of a submission, numbered ①–⑧ in order.
+- The dotted arrow ⑨ is the recovery path: the reconciler finds submissions stuck in `PENDING` or `RUNNING` (claim expired) and puts them back on the queue.
+- "×N" means several identical replicas.
+- Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events.
+- **Workers never talk to Kafka directly.** They write the result *and* the event to Postgres in one transaction. Debezium reads the committed event from Postgres's change log (the write-ahead log, WAL) and publishes it (§3.8).
+- **Debezium is only on the events path, never on the judging path.** If it's down, judging continues and only the leaderboard lags. §6.1 explains why it isn't used to feed the job queue.
+- Monitoring is left out to keep the diagram readable: every service sends metrics to Prometheus (Grafana dashboards) and traces to Jaeger (see §3.11).
+
+<details>
+<summary>Mermaid source (also in <code>docs/architecture.mmd</code>)</summary>
+
+```mermaid
+flowchart TB
+    NG["Nginx load balancer<br/><i>clients enter here</i>"] --> API["API servers ×N<br/>(stateless)"]
+    REC["Reconciler<br/><i>background job</i>"]
+
+    RL[("Redis<br/>rate-limit buckets")]
+    PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
+    Q[("Redis + Sentinel<br/>BullMQ queue")]
+
+    API -- "① rate limit" --> RL
+    API -- "② save PENDING" --> PG
+    API -- "③ enqueue" --> Q
+    REC -. "⑨ re-enqueue stuck<br/>PENDING / RUNNING" .-> Q
+
+    Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
+    W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
+    PG -- "⑦ change log (WAL)" --> DBZ["Debezium<br/>outbox connector<br/><i>Kafka Connect</i>"]
+    DBZ -- "publish" --> K[["Kafka<br/>submission.judged"]]
+
+    K -- "⑧ consume" --> LS["Leaderboard service"]
+    K --> AN["Analytics / audit"]
+    LS --> LBZ[("Redis<br/>leaderboard")]
+    LS -- "live updates" --> V["Contestants' browsers"]
+
+    classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
+    classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
+    classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
+    classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
+    class NG,API entry
+    class RL,PG,Q,LBZ store
+    class W,REC,DBZ proc
+    class K,LS,AN,V events
+```
+
+</details>
+
+To re-render the PNG after editing `docs/architecture.mmd`:
+
+```bash
+npx mmdc -i docs/architecture.mmd -o docs/architecture.png -s 2 -b white
+```
+
+(If mmdc says it can't find `chrome-headless-shell`, run `npx puppeteer browsers install chrome-headless-shell` once.)
+
+### Request lifecycle
+
+The numbers match the diagram.
+
+1. **Check rate limit.** The API runs an atomic Lua token-bucket check in Redis (per user, per IP, global).
+2. **Save as PENDING.** The API inserts a `PENDING` row into `submission_log`. The client's `Idempotency-Key` is stored with it, so a retried request returns the same submission instead of creating a second one. From this point on, the submission cannot be lost.
+3. **Enqueue.** The API adds a BullMQ job with `jobId = submission_log.id` and returns `202 { submissionId }`.
+4. **Pull job.** A worker takes the job from the queue.
+5. **Claim.** The worker calls `claim_submission`, which moves the row to `RUNNING` with a **lease** (a claim that expires at `lease_until`). If the row is already `DONE`, the worker skips it. If another worker holds a live lease, the worker backs off and retries later.
+6. **Judge and commit.** The worker runs the code in a locked-down Docker container, then calls `commit_result`. In **one Postgres transaction** that function:
+   - marks the row `DONE` (only if it isn't `DONE` already)
+   - updates the best score
+   - inserts a `submission.judged` event into `event_outbox`
+
+   If another run already committed, the function changes nothing and emits no event.
+7. **Publish.** Debezium reads the new `event_outbox` row from Postgres's change log and publishes it to Kafka. There's no polling, and nothing for the worker to retry.
+8. **Update leaderboard.** The leaderboard service consumes the event, updates the Redis sorted set, and pushes the change to browsers.
+9. **Recover.** The reconciler periodically finds rows stuck in `PENDING`, or `RUNNING` with an expired lease, and re-enqueues them.
+
+---
+
+## 3. Components
+
+### 3.1 Nginx load balancer
+**What:** Reverse proxy that spreads requests across API replicas (round-robin, with health checks).
+
+**Why:** API instances are stateless, so any instance can serve any request. The load balancer lets you add or remove API replicas without changing clients, and it's the single entry point used for TLS and request-size limits.
+
+**Alternatives considered:** A cloud load balancer or Kubernetes Ingress. Both are equivalent here; Nginx keeps the project runnable locally with Docker Compose.
+
+---
+
+### 3.2 API tier (Express, stateless)
+**What:** Validates the payload, applies rate limits, writes the `submission_log` row, enqueues the job, and serves the status endpoint.
+
+**Why stateless:** All state lives in Redis or Postgres, so replicas are interchangeable and can scale horizontally. The status endpoint reads from `submission_log` (Postgres), not BullMQ job data, so results stay visible even if Redis is wiped.
+
+**Idempotent submit:** Clients send an `Idempotency-Key` header (a UUID generated per submission attempt). The insert uses `on conflict (user_id, idempotency_key) do nothing returning id`, so a client that retries after a timeout gets the original `submissionId` back.
+
+**Guards:**
+- `express.json({ limit: '64kb' })` and a maximum code length.
+- `problemId` must exist in the problem registry.
+
+---
+
+### 3.3 Distributed rate limiter (Redis + Lua token bucket)
+**What:** A token bucket per key, stored in Redis and updated by one Lua script so the check and the token deduction happen atomically.
+
+**Why distributed:** With 3 API replicas, a per-process limiter lets each user through at **3× the intended rate**. The counters have to live in shared storage, and the check has to be atomic so two replicas can't both spend the user's last token.
+
+**Layers:**
+
+| Key | Example limit | Purpose |
+|---|---|---|
+| `rl:user:{user_id}` | 5 submissions/min, burst 3 | Fairness between contestants |
+| `rl:ip:{ip}` | 30 requests/min | Stops one client from faking many user IDs |
+| Global, tied to queue depth | Reject when waiting > threshold | **Backpressure:** return `429`/`503` with `Retry-After` instead of an unbounded backlog |
+
+**Algorithm choice:**
+- **Fixed window:** simple, but allows 2× bursts at the window boundary. Rejected.
+- **Sliding-window log:** exact, but stores one entry per request, so memory grows with traffic. Rejected.
+- **Token bucket:** O(1) memory per key, allows bounded bursts, one atomic Lua call. **Chosen.**
+
+**Failure mode:** If Redis is unreachable, per-user limits **fail open**: a contest shouldn't stop because the limiter is down. The global backpressure limit **fails closed**, to protect the workers.
+
+**Response headers:** `X-RateLimit-Remaining` and `Retry-After`.
+
+---
+
+### 3.4 Postgres (source of truth)
+Postgres holds three tables. Everything else (Redis queue, Kafka topic, leaderboard) can be rebuilt from them.
+
+```sql
+-- Every accepted submission, written BEFORE it is enqueued.
+create table submission_log (
+  id               uuid primary key default gen_random_uuid(),
+  user_id          text not null,
+  problem_id       text not null,
+  idempotency_key  text not null,
+  code             text not null,
+  language         text not null,
+  status           text not null default 'PENDING',  -- PENDING | RUNNING | DONE | FAILED
+  verdict          text,
+  score            numeric,
+  instructions     bigint,
+  error            text,
+  attempts         int not null default 0,            -- how many times a worker claimed it
+  worker_id        text,                              -- who holds the current lease
+  lease_until      timestamptz,                       -- claim expires at this time
+  created_at       timestamptz not null default now(),
+  updated_at       timestamptz not null default now(),
+  unique (user_id, idempotency_key)
+);
+create index on submission_log (status, updated_at);
+
+-- Best result per contestant per problem (existing table).
+-- submissions (user_id, problem_id, score, instruction_count), unique (user_id, problem_id)
+
+-- Events to publish to Kafka (transactional outbox, read by Debezium).
+-- Column names follow Debezium's Outbox Event Router defaults.
+create table event_outbox (
+  id             uuid primary key default gen_random_uuid(),
+  aggregatetype  text not null default 'submission',
+  aggregateid    text not null,                       -- user_id → Kafka message key (partition)
+  type           text not null default 'submission.judged',
+  payload        jsonb not null,
+  created_at     timestamptz not null default now()
+);
+-- Debezium reads inserts from the WAL, so rows need no "sent" flag.
+-- They're kept 7 days for audit and debugging, then deleted.
+```
+
+**Status transitions:**
+
+```
+PENDING ──claim──► RUNNING ──commit──► DONE
+   ▲                  │
+   └──release (infra  ├──retries exhausted / attempts cap──► FAILED
+      error) / lease  │
+      expiry ─────────┘
+```
+
+`DONE` is final. `FAILED` rows can be claimed again when the DLQ is replayed after a fix, and a late successful run may still move `FAILED` to `DONE`, because a real verdict is better than giving up.
+
+**Why Postgres is the source of truth:** Redis is fast but not durable enough to be the record. With every submission in `submission_log`, **Redis becomes a delivery mechanism that can always be rebuilt from Postgres.** If Redis loses jobs (crash, failover, or eviction), nothing is lost: the rows are still `PENDING`, and the reconciler re-enqueues them.
+
+**Cost:** One extra insert per submission, about 1–5 ms locally or about 20–60 ms over the network to Supabase. That's small next to judging time (0.5–30 s per submission). Measure the overhead with the load test (see §8).
+
+---
+
+### 3.5 Redis + BullMQ (job queue), with Redis Sentinel
+**What:** BullMQ job queue `code-submissions` on Redis. Sentinel runs one primary and two replicas with automatic failover.
+
+**Why BullMQ:** Judging is a **job queue** workload: each submission must be processed once, takes seconds, and can fail. BullMQ provides:
+- each job delivered to one worker at a time, using atomic Lua scripts
+- **stall detection** (if a worker crashes, its job lock expires and the job is re-run)
+- retries with exponential backoff
+- a failed-job set that works as a dead-letter queue (DLQ)
+- deduplication by `jobId`: adding a job whose id already exists in Redis is ignored
+
+**Job options:** `jobId: submissionId`, `attempts: 5`, `backoff: { type: 'exponential', delay: 5000 }`, worker `maxStalledCount: 2`.
+
+**Why Sentinel:** Removes Redis as a single point of failure. ioredis supports Sentinel natively. Replication is asynchronous, so a failover can drop the last few writes; the reconciler (§3.9) covers that.
+
+**Required Redis config:**
+- `appendonly yes`, `appendfsync everysec`: jobs survive restarts, with at most about 1 s of loss.
+- `maxmemory-policy noeviction`: **required by BullMQ.** When memory is full, Redis rejects writes loudly instead of silently evicting jobs.
+
+**Retention:** `removeOnComplete: { age: 3600 }` and `removeOnFail: { age: 86400 }`. Results live in Postgres, so Redis memory stays bounded.
+
+**Why not Kafka for the job queue?**
+- Kafka is a partitioned log. A consumer processes its partition in order, so one 30 s time-limit job **blocks everything behind it in that partition**.
+- Parallelism is capped at the partition count.
+- Kafka has no built-in per-job ack, retry delay, DLQ, or stall detection; all of that would have to be built by hand.
+
+Kafka is used where it fits: fan-out of result events (§3.7).
+
+---
+
+### 3.6 Worker tier (BullMQ workers + Docker sandboxes)
+**What:** N worker processes on M nodes. Each worker pulls jobs, claims the submission, runs the contestant's code in a single-use, locked-down container, and commits the result.
+
+**Correctness rules:**
+
+1. **Claim with a lease before judging.** The lease makes sure only one worker judges a submission at a time, and lets another worker take over if the holder dies:
+
+   ```sql
+   create function claim_submission(p_id uuid, p_worker text)
+   returns text language plpgsql as $$
+   declare v_status text;
+   begin
+     update submission_log
+        set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
+            lease_until = now() + interval '90 seconds', updated_at = now()
+      where id = p_id
+        and (status in ('PENDING', 'FAILED')
+             or (status = 'RUNNING' and lease_until < now()))
+     returning status into v_status;
+     if found then return 'CLAIMED'; end if;
+
+     select status into v_status from submission_log where id = p_id;
+     return coalesce(v_status, 'MISSING');  -- 'DONE' → skip, 'RUNNING' → lease held
+   end $$;
+   ```
+
+   - `CLAIMED` → judge it.
+   - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
+   - `RUNNING` (someone else's live lease) → throw a `LeaseHeld` error, so BullMQ retries with backoff. By the next attempt the holder has either finished (`DONE`) or its lease has expired (claimable).
+
+   **Lease length:** 90 s, longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
+
+2. **Commit the result, the best score and the event in one transaction.**
+
+   ```sql
+   create function commit_result(p_id uuid, p_verdict text, p_score numeric,
+                                 p_instr bigint, p_error text)
+   returns boolean language plpgsql as $$
+   declare v_row submission_log;
+   begin
+     update submission_log
+        set status = 'DONE', verdict = p_verdict, score = p_score,
+            instructions = p_instr, error = p_error,
+            lease_until = null, updated_at = now()
+      where id = p_id and status <> 'DONE'          -- first commit wins
+     returning * into v_row;
+
+     if not found then return false; end if;        -- duplicate run: change nothing, emit nothing
+
+     if p_score > 0 then                            -- atomic max-merge of the best score
+       insert into submissions (user_id, problem_id, score, instruction_count)
+       values (v_row.user_id, v_row.problem_id, p_score, p_instr)
+       on conflict (user_id, problem_id) do update
+         set score = excluded.score, instruction_count = excluded.instruction_count
+         where excluded.score > submissions.score
+            or (excluded.score = submissions.score
+                and excluded.instruction_count < submissions.instruction_count);
+     end if;
+
+     insert into event_outbox (aggregateid, payload)
+     values (v_row.user_id, jsonb_build_object(
+       'submissionId', v_row.id, 'userId', v_row.user_id, 'problemId', v_row.problem_id,
+       'verdict', p_verdict, 'score', p_score, 'instructions', p_instr,
+       'judgedAt', now()));
+     return true;
+   end $$;
+   ```
+
+   A Postgres function runs as one transaction, so this replaces the current read-then-write code (a race between concurrent writers) and the separate Kafka publish (a dual write). Workers call it through Supabase RPC.
+   - **Max-merge:** the best score ends up the same whatever order the writes arrive in, and repeating a write changes nothing.
+   - **Conditional `DONE`:** a duplicate run commits nothing and emits no duplicate event.
+   - **Event in the same transaction:** the result and the event are saved together or not at all, so an event can't be lost between them.
+
+3. **Separate user failures from infrastructure failures.**
+   - The contestant's code fails (wrong answer, time limit, runtime error, memory limit): that's a **verdict**. Commit it like any other result.
+   - The infrastructure fails (Docker daemon, database, disk): call `release_submission` (sets the row back to `PENDING` if this worker still holds the lease), then **throw**, so BullMQ retries with backoff.
+   - When BullMQ's last attempt fails, the worker's `failed` handler marks the row `FAILED` (`where status <> 'DONE'`). The job stays in BullMQ's failed set as the DLQ, and an alert fires.
+
+4. **Deterministic judging across nodes.**
+   - Scores are opcode counts (`sys.settrace`), so they don't depend on hardware.
+   - Time limits use **CPU time** (`ITIMER_VIRTUAL` / `RLIMIT_CPU`) rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts.
+   - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions.
+
+5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
+
+**Autoscaling:** The number of workers scales with queue depth (KEDA `redis` scaler on Kubernetes, or a simple script with Docker Compose).
+
+---
+
+### 3.7 Kafka (`submission.judged` event stream)
+**What:** One event per judged submission, published by Debezium from the outbox table (§3.8):
+
+```json
+{ "submissionId": "…", "userId": "…", "problemId": "…",
+  "verdict": "ACCEPTED", "score": 14.3, "instructions": 81234, "judgedAt": "…" }
+```
+
+The topic is **partitioned by `user_id`**.
+
+**Why Kafka here:** This is a fan-out event-streaming workload, which is what Kafka is built for:
+- **Multiple independent consumer groups** (leaderboard, analytics, audit) read the same events at their own pace without affecting each other.
+- **Replay:** the leaderboard can be rebuilt from scratch by resetting the consumer offset.
+- **Decoupling:** adding a new consumer (notifications, plagiarism checks) needs no change to the workers.
+
+**Delivery:** at-least-once. The same event can arrive twice (for example, Kafka Connect restarts and re-sends events published since its last saved position). Every consumer must therefore be idempotent, and the leaderboard also doesn't depend on event order (§3.10).
+
+**Producer settings** (Kafka Connect's producer): `acks=all` and `enable.idempotence=true`, so a published event is on all in-sync replicas and producer retries don't create duplicates inside Kafka.
+
+---
+
+### 3.8 Debezium outbox connector (Kafka Connect)
+**What:** Debezium's Postgres connector, running inside Kafka Connect, reads Postgres's write-ahead log (WAL) through logical replication. It's limited to the `event_outbox` table, and its **Outbox Event Router** turns each inserted row into a Kafka message on `submission.judged`, keyed by `user_id`:
+
+```json
+{
+  "name": "judge-outbox",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "database.hostname": "db.<project-ref>.supabase.co",
+    "database.port": "5432",
+    "database.user": "debezium",
+    "database.dbname": "postgres",
+    "topic.prefix": "judge",
+    "table.include.list": "public.event_outbox",
+    "publication.name": "judge_outbox_pub",
+    "publication.autocreate.mode": "filtered",
+    "slot.name": "judge_outbox_slot",
+    "tombstones.on.delete": "false",
+    "heartbeat.interval.ms": "10000",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+    "transforms.outbox.table.field.event.key": "aggregateid",
+    "transforms.outbox.route.topic.replacement": "submission.judged"
+  }
+}
+```
+
+The database password comes from Kafka Connect's secrets config, not this file. Treat the config as a sketch and check it against the Debezium docs for the version you deploy.
+
+**Why Debezium here:**
+- **No dual write, no polling.** The event row commits in the same transaction as the result, and Debezium picks it up from the WAL within milliseconds. The worker never has to retry a publish.
+- **Commit order is kept.** The WAL is in commit order, so events reach Kafka in the order their transactions committed. A polling relay with several instances can reorder them.
+- **No custom relay code.** It's the standard implementation of the transactional outbox pattern, so there's less code of your own to get wrong.
+- **It's off the judging path.** If Debezium, Kafka Connect or Kafka is down, submissions are still judged and stored; only the leaderboard lags.
+
+**Delivery:** Kafka Connect saves the connector's position in the WAL (its LSN) in Kafka. After a crash it resumes from the last saved position, so events published since then can be sent again: at-least-once. Consumers are idempotent (§3.10).
+
+**Requirements and risks on Supabase:**
+- Logical replication: `wal_level = logical`, a database role with replication permission, and a **direct** database connection (port 5432, not the connection pooler).
+- **Replication-slot growth.** While Debezium is stopped, Postgres keeps all WAL since the slot's position, which uses disk. Monitor slot lag (`pg_replication_slots`), alert on it, and cap it with `max_slot_wal_keep_size` if your plan allows. If the cap is hit, the slot is invalidated. Recovery: recreate the connector and rebuild the leaderboard from the `submissions` table.
+- Check that your Supabase plan allows a replication slot for an external client before building on this.
+
+**Fallback (polling relay):** If logical replication isn't available, add a `sent_at` column to `event_outbox` and run a small relay instead. It loops `select … where sent_at is null order by created_at limit 100 for update skip locked`, publishes the batch, and sets `sent_at`. The guarantees are the same (at-least-once, nothing lost), but it polls and can reorder events.
+
+**Cleanup:** A daily job deletes outbox rows older than 7 days. Debezium has already read them from the WAL, and `tombstones.on.delete=false` stops the deletes from producing Kafka messages.
+
+---
+
+### 3.9 Reconciler
+**What:** A periodic job (every ~30 s) that finds work that fell through the cracks:
+
+```sql
+select id, attempts from submission_log
+ where (status = 'PENDING' and updated_at < now() - interval '2 minutes')
+    or (status = 'RUNNING' and lease_until < now() - interval '30 seconds');
+```
+
+For each row:
+
+| Condition | Action |
+|---|---|
+| `attempts >= 5` | Mark `FAILED` (`error = 'gave up after 5 attempts'`) and alert. This stops a submission that crashes workers ("poison pill") from looping forever. |
+| BullMQ job exists and is `waiting`, `delayed` or `active` | Do nothing. It's already queued (e.g. a large backlog) or running. |
+| BullMQ job exists but is `completed` or `failed` | `job.remove()`, then add again with the same `jobId`. Otherwise the old job's id silently blocks the re-add. |
+| No BullMQ job | Add it with `jobId = submission id`. |
+
+**Why:** This closes every gap where work could disappear:
+- the API wrote to Postgres but the enqueue failed
+- Redis lost jobs during a failover
+- a worker died and stall detection didn't rescue the job
+- a job ran out of BullMQ retries without its row being marked `FAILED`
+
+**Why it doesn't cause duplicate runs:** A slow job is not "stuck". Its lease (90 s) is longer than any judge run, the reconciler waits a further 30 s grace period, and it skips any job that's still active in BullMQ. Duplicates can still happen in rare cases (§4.3), but the claim and the conditional commit make them harmless.
+
+**Running a single instance:** The reconciler takes a Postgres advisory lock (`pg_try_advisory_lock`), so only one copy runs at a time even when it's deployed on every node.
+
+---
+
+### 3.10 Leaderboard service
+**What:** A Kafka consumer that maintains `leaderboard:{problemId}` as a Redis sorted set and pushes rank changes to connected clients over WebSocket or SSE. It commits Kafka offsets **after** updating Redis (at-least-once).
+
+**Ranking with one number:** The ranking is "higher score wins; on equal score, fewer instructions wins". `ZADD … GT` compares a single number, so both values are packed into one:
+
+```
+rank_value = round(score × 100) × 10^10 − instructions
+ZADD leaderboard:{problemId} GT rank_value {userId}
+```
+
+A higher score always gives a higher value, and on equal score fewer instructions gives a higher value. The value stays exact in a double while `instructions < 10^10` and `score × 100 < ~900,000`. Because `GT` only ever raises a value, applying an event twice or out of order gives the same result.
+
+**Why:** Reading a leaderboard from a sorted set is O(log N), versus scanning Postgres on every page load. The sorted set is a **derived view, not a source of truth**: it can be rebuilt from the `submissions` table or by replaying the Kafka topic.
+
+---
+
+### 3.11 Observability
+| Tool | Used for |
+|---|---|
+| **Prometheus** (`prom-client`, `/metrics` on every service) | Queue depth, queue-wait time, execution time, verdict counts, retries, DLQ size, rate-limit rejections, containers per node, **Debezium lag** (`MilliSecondsBehindSource`), **replication-slot WAL size**, **oldest PENDING age**, reconciler re-queues, lease takeovers, duplicate commits (`commit_result` returned false) |
+| **Grafana** | Dashboards and alerts: queue growing, DLQ above 0, Debezium lag above 30 s, slot WAL above a size limit, oldest PENDING above 5 min, p95 above target |
+| **OpenTelemetry → Jaeger** | One trace per submission across API → Redis → worker → Postgres → Debezium → Kafka → leaderboard, with trace context carried in job data, the outbox payload and Kafka headers |
+| **pino** (structured JSON logs) | Every log line includes `submissionId`, `workerId`, `nodeId`, `attempt` |
+
+---
+
+## 4. Failure Cases and How the Design Handles Them
+
+Each table follows a submission through one stage. "Result" is what the contestant and the system end up with.
+
+### 4.1 Submit (API)
+
+| Failure | What happens | How the design handles it | Result |
+|---|---|---|---|
+| Client times out and retries a submit the server already accepted | Second identical request | `unique (user_id, idempotency_key)`: the insert is a no-op and returns the original `submissionId` | One submission, not two |
+| API crashes before saving to Postgres | Client gets an error | Client retries with the same idempotency key | Accepted on retry |
+| API crashes after saving (②) but before enqueueing (③) | Row is `PENDING`, no job exists | Reconciler finds the stale `PENDING` row and enqueues it | Judged, a couple of minutes late |
+| Redis (queue) down at submit | Enqueue fails | Row is already saved, so the API still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
+| Postgres down at submit | Can't save the row | API returns `503`; client retries with the same idempotency key | Nothing accepted that could be lost |
+| Rate-limiter Redis down | Can't read buckets | Per-user limits fail open; the global backpressure limit fails closed | Contest keeps running; workers stay protected |
+| One user spams | Their token bucket is empty | `429` + `Retry-After` | Other contestants unaffected |
+| Huge payload | Oversized body | `express.json` limit + code-length check → `413`/`400` | Rejected before touching storage |
+
+### 4.2 Queue (Redis + BullMQ)
+
+| Failure | What happens | How the design handles it | Result |
+|---|---|---|---|
+| Redis primary crashes | Sentinel promotes a replica in seconds | ioredis reconnects through Sentinel; jobs lost to async replication are re-enqueued by the reconciler | Brief pause, nothing lost |
+| Redis restarts | Jobs reloaded from the AOF (up to ~1 s lost) | Reconciler re-enqueues anything lost | Nothing lost |
+| Redis memory full | `noeviction` rejects new writes; nothing is silently dropped | Enqueue fails like "Redis down" (row saved, reconciler retries); backpressure rejects new submits before this point | Delay, not loss |
+| Backlog spike (thousands queued) | Queue-wait time grows | Global backpressure returns `429`/`503` above a threshold; autoscaler adds workers; the reconciler skips jobs that are already waiting, so it doesn't add duplicates | Bounded latency, explicit rejections |
+| Re-queue blocked by an old job with the same id | BullMQ ignores `add` because a `completed`/`failed` job still holds the `jobId` | Reconciler removes the old job first, then re-adds | Job actually re-runs |
+
+### 4.3 Judge (workers)
+
+| Failure | What happens | How the design handles it | Result |
+|---|---|---|---|
+| Worker crashes mid-judge | Job lock expires; row is `RUNNING` with a lease | BullMQ stall detection re-queues the job. The next worker gets `LeaseHeld` until the 90 s lease expires, then claims it | Judged once more; no duplicate result |
+| Job is just slow (not stuck) | Still running inside the time limit | Lease (90 s) exceeds the max judge time; reconciler waits for lease expiry + 30 s and skips active jobs | No re-queue, no duplicate run |
+| Two workers end up judging the same submission (false stall detection, or a "zombie" worker cut off from Redis keeps running) | Both reach `commit_result` | Conditional `UPDATE … WHERE status <> 'DONE'`: the first commit wins; the second changes nothing and emits no event | One result, one event |
+| Worker crashes after committing but before acking the BullMQ job | Job re-runs | `claim_submission` returns `DONE`, so the worker completes the job without judging | No re-judge, no duplicate event |
+| Worker crashes between saving the result and publishing the event | — | Can't happen: the event is written to `event_outbox` in the same transaction as the result | Event never lost |
+| Docker daemon / DB / disk error | Infrastructure failure, not the contestant's fault | Release the lease, throw, BullMQ retries with exponential backoff | Judged on a later attempt |
+| Retries exhausted | BullMQ moves the job to the failed set (DLQ) | `failed` handler marks the row `FAILED`; alert fires; DLQ can be replayed after the fix | Visible failure, never silent |
+| Marking `FAILED` itself fails (DB down) | Row stays `RUNNING` | Lease expires; reconciler re-queues; `attempts` cap eventually marks it `FAILED` | Bounded, never stuck forever |
+| Poison submission that crashes the worker every time | Repeated stalls | BullMQ `maxStalledCount` fails the job; reconciler's `attempts >= 5` cap marks it `FAILED` | Doesn't loop forever or starve others |
+| Contestant code: infinite loop, fork bomb, memory blow-up, network access | Hostile or buggy code | Sandbox limits: CPU-time limit, 30 s container timeout, `--memory`, `--pids-limit`, `--network=none`, read-only FS | Normal verdict (TLE / runtime error), worker unaffected |
+| Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node |
+| Worker node scaled down mid-job | `SIGTERM` | Graceful shutdown finishes running containers; anything left is covered by the lease + stall detection | No lost work |
+
+### 4.4 Events (Debezium, Kafka, leaderboard)
+
+| Failure | What happens | How the design handles it | Result |
+|---|---|---|---|
+| Kafka down | Debezium can't publish | Connector retries; Postgres keeps the WAL in the replication slot; Debezium resumes from its saved position when Kafka is back | Leaderboard is late, nothing lost |
+| Debezium / Kafka Connect crashes | Stops reading the WAL | Restarts from its last saved position (LSN); events since then are published again; consumers are idempotent (`ZADD … GT`) | Duplicate events, same leaderboard |
+| Debezium down for a long time | The replication slot holds WAL, so Postgres disk use grows | Alert on slot WAL size; `max_slot_wal_keep_size` caps it. If the cap is hit: recreate the connector and rebuild the leaderboard from `submissions` | Disk use bounded; leaderboard fully recoverable |
+| Postgres failover (managed by Supabase) | The replication slot may not survive the switch to a standby | Connector recreates its slot; any events in the gap are covered by rebuilding the leaderboard from `submissions` | Recoverable |
+| Debezium down while judging continues | — | Judging doesn't depend on Debezium; results and events keep committing to Postgres | Contest unaffected, leaderboard catches up |
+| Events arrive out of order | Older result processed after a newer one | `GT` only raises the value, so order doesn't matter | Correct leaderboard |
+| Same score, fewer instructions | Plain `ZADD GT score` wouldn't update | Packed `rank_value` (§3.10) puts the instruction tie-break into the one number | Efficient solution ranks higher |
+| Leaderboard service crashes | Stops consuming | Restarts from the last committed offset and reprocesses a few events idempotently | Brief lag, correct state |
+| Leaderboard Redis data lost | Sorted set gone | Rebuild from the `submissions` table (source of truth) or by replaying the Kafka topic | Fully recoverable |
+| Analytics consumer is slow | Its consumer group falls behind | Separate consumer group, so the leaderboard is unaffected | Isolation between consumers |
+
+### 4.5 Background jobs and the database
+
+| Failure | What happens | How the design handles it | Result |
+|---|---|---|---|
+| Reconciler down | Recovery paused | Normal path is unaffected; alert on "oldest PENDING age"; it catches up on restart | Recovery delayed, nothing lost |
+| Two reconcilers running | Could double re-queue | Postgres advisory lock: only one runs; `jobId` dedup as a second guard | One re-queue |
+| Postgres down | Source of truth unavailable | API returns `503`; workers fail to claim/commit and retry with backoff; Debezium pauses | System pauses safely; resumes with nothing lost |
+| Clock skew between machines | Lease times could disagree | All lease checks use Postgres `now()`, a single clock | No effect |
+
+### 4.6 Guarantees
+
+| Property | Guarantee | How |
+|---|---|---|
+| Submission durability | An accepted (`202`) submission is never lost | Saved to Postgres before acknowledging; reconciler |
+| Processing | At-least-once | BullMQ retries + stall detection + reconciler |
+| Results | Effectively exactly-once | Lease claim + conditional commit + idempotent max-merge |
+| Events | At-least-once delivery, never lost | Transactional outbox + Debezium CDC |
+| Leaderboard | Eventually consistent, order-independent | Idempotent `ZADD GT` with packed rank value |
+| Termination | Every submission ends `DONE` or `FAILED` | BullMQ attempts + reconciler `attempts` cap |
+
+### 4.7 Known limits
+
+- **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. This relies on Supabase's managed backups and high availability.
+- **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
+- **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
+- **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
+- **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on Supabase's disk, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
+
+---
+
+## 5. Data Ownership
+
+| Data | Source of truth | Derived copies |
+|---|---|---|
+| Submissions, verdicts, status | Postgres `submission_log` | BullMQ job data (temporary) |
+| Best score per user/problem | Postgres `submissions` | Redis leaderboard sorted set |
+| Judged events | Postgres `event_outbox` (kept 7 days) | Kafka topic (retention period), analytics store |
+| Rate-limit state | Redis (temporary, OK to lose) | — |
+
+---
+
+## 6. Key Design Decisions (summary)
+
+| Decision | Chosen | Rejected | Reason |
+|---|---|---|---|
+| Job queue | BullMQ on Redis | Kafka, RabbitMQ | Kafka has per-partition head-of-line blocking and no per-job retry/DLQ; RabbitMQ adds little over BullMQ |
+| Queue durability | Postgres `submission_log` + reconciler | Trusting Redis alone | Redis replication is asynchronous and AOF can lose about 1 s |
+| Postgres as the queue (`SKIP LOCKED`) | Not used | — | Viable at this scale, but polling and row locks create contention and table bloat at high volume; Redis is better suited to the dispatch path |
+| Duplicate-run protection | Lease claim + conditional commit | Trusting single delivery | No queue can guarantee exactly-once delivery; duplicates have to be harmless |
+| Score write | Atomic SQL max-merge | Read-then-write in Node | Read-then-write races across nodes |
+| Event publishing | Transactional outbox + Debezium CDC | Publish from the worker after commit; polling relay | Publishing after commit is a dual write that loses events on a crash or Kafka outage. Debezium reads the WAL in commit order without polling. The polling relay stays as the fallback (§3.8). |
+| Feeding the job queue | API enqueues directly + reconciler | Debezium → Kafka → BullMQ | Puts Kafka on the judging path for little gain; see §6.1 |
+| Result fan-out | Kafka | Redis pub/sub | Pub/sub has no persistence or replay; Kafka supports independent consumer groups |
+| Leaderboard ranking | Packed rank value + `ZADD GT` | `ZADD GT score` | Plain score can't express the instruction tie-break |
+| Rate limiting | Redis Lua token bucket | Per-process limiter, fixed window | Per-process limits multiply by replica count; fixed windows allow 2× boundary bursts |
+| Time limits | CPU time | Wall clock | Wall clock varies with node load, so verdicts would differ between nodes |
+
+### 6.1 Why Debezium isn't used to feed the job queue
+
+An appealing alternative: the API writes only to Postgres, and Debezium streams new `submission_log` rows to Kafka, which feeds them into the BullMQ queue. The API makes one call instead of two. It was rejected for these reasons:
+
+1. **Kafka Connect can't create BullMQ jobs.** A BullMQ job isn't one Redis key. `queue.add` runs a Lua script that writes the job's data, the wait list, the id counter and the events stream together. Generic Kafka Connect Redis sinks only do plain writes like `SET` or `XADD`, so workers would never see the jobs. It would need a custom dispatcher service that reads Kafka and calls `queue.add`.
+2. **It puts Kafka on the judging path.** In this design, a Kafka outage only delays the leaderboard. With CDC dispatch, Kafka, Debezium, Kafka Connect and the dispatcher all have to be up for anything to be judged. That's four more components that can stop the contest.
+3. **It doesn't remove the reconciler.** It replaces only one of the reconciler's four cases ("enqueue failed after the save"). Redis losing jobs in a failover, and workers dying while holding a lease, still need it.
+4. **The problem it solves is already solved.** The API's second write is safe because Postgres is written first and the reconciler catches a failed enqueue. That costs a few milliseconds per submission.
+5. **More latency per submission.** Every submission would wait for Postgres → Debezium → Kafka → dispatcher → Redis before judging could start, instead of one direct enqueue.
+6. **More load on the replication slot.** Every submission, not just every result, would flow through the slot, which makes the slot-growth risk (§3.8) more serious.
+
+Debezium is used where it fits: on the events path (§3.8), where an outage only delays the leaderboard.
+
+---
+
+## 7. Deployment
+
+**Local / demo:** Docker Compose with:
+- `nginx`
+- `api` ×3
+- `worker` ×N (with the host Docker socket mounted)
+- `redis` + 2 replicas + 3 Sentinels
+- `kafka` (KRaft mode, no ZooKeeper)
+- `kafka-connect` (Debezium Postgres connector with the outbox router)
+- `leaderboard`
+- `reconciler`
+- `prometheus`, `grafana`, `jaeger`
+
+Postgres stays on Supabase.
+
+**Stretch:** Kubernetes (kind / k3d) with KEDA autoscaling workers on Redis queue depth.
+
+---
+
+## 8. Verification & Metrics
+
+- **Load test (k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
+- **Chaos tests**, one per failure in §4, run during a load test:
+  - kill the Redis primary
+  - kill a worker mid-judge
+  - stop Kafka for 2 minutes
+  - kill Kafka Connect mid-run (Debezium should resume from its saved position)
+  - stop Debezium for 10 minutes and watch replication-slot WAL size and the leaderboard catching up
+  - pause a worker (`docker pause`) past its lease so another worker takes over
+  - restart the leaderboard service and wipe its Redis key
+- **Checks after each chaos run:**
+  - every `submission_log` row ends up `DONE` or `FAILED`
+  - **0 lost submissions**
+  - every best score equals the maximum computed offline from all verdicts
+  - every `DONE` row has exactly one `event_outbox` row
+  - the Redis leaderboard matches the `submissions` table
+- **Overhead measurements:** submit insert cost, rate limiter cost per request, commit transaction cost, commit-to-Kafka lag (Debezium).
+
+---
+
+## 9. Roadmap
+
+| Phase | Scope | Done when |
+|---|---|---|
+| 1. Correctness | `claim_submission` / `commit_result` (atomic max-merge, conditional `DONE`), retry vs. verdict split, CPU-time limits, pinned image, graceful shutdown | Concurrent same-user load test produces correct best scores; duplicate runs produce one result |
+| 2. Durability | Local Redis (AOF, noeviction), `submission_log` + idempotency key, reconciler, Sentinel | Killing Redis or a worker partway through a run loses 0 submissions |
+| 3. Scale | Docker Compose with Nginx + N APIs + N workers, distributed rate limiter, backpressure | Throughput scales with worker count; limits hold across replicas |
+| 4. Events | `event_outbox` + Debezium outbox connector on Kafka Connect (polling relay if your Supabase plan doesn't allow a replication slot), Kafka `submission.judged`, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly from a replay |
+| 5. Operations | Prometheus, Grafana, OTel tracing, k6 + the chaos test suite in §8 | Dashboard + end-to-end trace for one submission; all chaos checks pass |
+| 6. Stretch | Kubernetes + KEDA autoscaling | Workers scale automatically with queue depth |

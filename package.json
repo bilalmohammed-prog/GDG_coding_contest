@@ -8,7 +8,7 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "start:api": "npx tsx src/index.ts",
     "start:worker": "npx tsx src/worker.ts",
-    "start": "npm run start:api"
+    "start": "sh start.sh"
   },
   "keywords": [],
   "author": "",
@@ -24,7 +24,9 @@
     "typescript": "^7.0.2"
   },
   "devDependencies": {
+    "@mermaid-js/mermaid-cli": "^12.2.0",
     "pm2": "^7.0.4",
+    "puppeteer": "^25.19.0",
     "supabase": "^2.116.0",
     "tsx": "^4.23.12"
   }

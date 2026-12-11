@@ -1,0 +1,31 @@
+flowchart TB
+    NG["Nginx load balancer<br/><i>clients enter here</i>"] --> API["API servers ×N<br/>(stateless)"]
+    REC["Reconciler<br/><i>background job</i>"]
+
+    RL[("Redis<br/>rate-limit buckets")]
+    PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
+    Q[("Redis + Sentinel<br/>BullMQ queue")]
+
+    API -- "① rate limit" --> RL
+    API -- "② save PENDING" --> PG
+    API -- "③ enqueue" --> Q
+    REC -. "⑨ re-enqueue stuck<br/>PENDING / RUNNING" .-> Q
+
+    Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
+    W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
+    PG -- "⑦ change log (WAL)" --> DBZ["Debezium<br/>outbox connector<br/><i>Kafka Connect</i>"]
+    DBZ -- "publish" --> K[["Kafka<br/>submission.judged"]]
+
+    K -- "⑧ consume" --> LS["Leaderboard service"]
+    K --> AN["Analytics / audit"]
+    LS --> LBZ[("Redis<br/>leaderboard")]
+    LS -- "live updates" --> V["Contestants' browsers"]
+
+    classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
+    classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
+    classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
+    classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
+    class NG,API entry
+    class RL,PG,Q,LBZ store
+    class W,REC,DBZ proc
+    class K,LS,AN,V events

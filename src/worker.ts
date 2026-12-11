@@ -16,7 +16,7 @@ const __dirname = path.dirname(__filename);
 
 const execFilePromise = util.promisify(execFile);
 
-const WORKER_CONCURRENCY = 5;
+const WORKER_CONCURRENCY = 10;
 const TIME_LIMIT_SECONDS = 3;
 const CONTAINER_TIMEOUT_SECONDS = 30;
 const POINTS_PER_TEST = 1;
