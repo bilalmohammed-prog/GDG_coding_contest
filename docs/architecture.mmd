@@ -9,7 +9,8 @@ flowchart TB
     API -- "① rate limit" --> RL
     API -- "② save PENDING" --> PG
     API -- "③ enqueue" --> Q
-    REC -. "⑨ re-enqueue stuck<br/>PENDING / RUNNING" .-> Q
+    REC -. "⑨ query stuck rows<br/>(older than lease + grace)" .-> PG
+    REC -. "re-enqueue" .-> Q
 
     Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
     W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG

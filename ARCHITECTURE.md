@@ -32,7 +32,7 @@ handles.
 
 **How to read it:**
 - Solid arrows are the normal path of a submission, numbered ①–⑧ in order.
-- The dotted arrow ⑨ is the recovery path: the reconciler finds submissions stuck in `PENDING` or `RUNNING` (claim expired) and puts them back on the queue.
+- The dotted arrows ⑨ are the recovery path: the reconciler queries Postgres for submissions stuck in `PENDING`, or in `RUNNING` with an expired claim, and puts them back on the queue. "Stuck" means older than the lease (90 s, longer than any judge run) plus a 30 s grace period, so slow jobs are never re-queued.
 - "×N" means several identical replicas.
 - Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events.
 - **Workers never talk to Kafka directly.** They write the result *and* the event to Postgres in one transaction. Debezium reads the committed event from Postgres's change log (the write-ahead log, WAL) and publishes it (§3.8).
@@ -54,7 +54,8 @@ flowchart TB
     API -- "① rate limit" --> RL
     API -- "② save PENDING" --> PG
     API -- "③ enqueue" --> Q
-    REC -. "⑨ re-enqueue stuck<br/>PENDING / RUNNING" .-> Q
+    REC -. "⑨ query stuck rows<br/>(older than lease + grace)" .-> PG
+    REC -. "re-enqueue" .-> Q
 
     Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
     W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
@@ -321,7 +322,8 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 3. **Separate user failures from infrastructure failures.**
    - The contestant's code fails (wrong answer, time limit, runtime error, memory limit): that's a **verdict**. Commit it like any other result.
    - The infrastructure fails (Docker daemon, database, disk): call `release_submission` (sets the row back to `PENDING` if this worker still holds the lease), then **throw**, so BullMQ retries with backoff.
-   - When BullMQ's last attempt fails, the worker's `failed` handler marks the row `FAILED` (`where status <> 'DONE'`). The job stays in BullMQ's failed set as the DLQ, and an alert fires.
+   - When BullMQ's last attempt fails, the worker's `failed` handler marks the row `FAILED` with verdict `SYSTEM_ERROR` (`where status <> 'DONE'`). The job stays in BullMQ's failed set as the DLQ, and an alert fires.
+   - **`SYSTEM_ERROR` vs. `RUNTIME_ERROR`:** the status endpoint shows `SYSTEM_ERROR` to the contestant, so "the judge failed" is never confused with "your code crashed". If the contestant's code crashes *its own sandbox* (segfault, memory limit, container killed), that's an ordinary `RUNTIME_ERROR` verdict, committed once, with no retry loop. Only crashes of the *worker itself* (for example, output so large it exhausts the worker process) count toward the attempts cap.
 
 4. **Deterministic judging across nodes.**
    - Scores are opcode counts (`sys.settrace`), so they don't depend on hardware.
@@ -417,7 +419,7 @@ For each row:
 
 | Condition | Action |
 |---|---|
-| `attempts >= 5` | Mark `FAILED` (`error = 'gave up after 5 attempts'`) and alert. This stops a submission that crashes workers ("poison pill") from looping forever. |
+| `attempts >= 5` | Mark `FAILED` with verdict `SYSTEM_ERROR` (`error = 'gave up after 5 attempts'`) and alert. This stops a submission that crashes workers ("poison pill") from looping forever. |
 | BullMQ job exists and is `waiting`, `delayed` or `active` | Do nothing. It's already queued (e.g. a large backlog) or running. |
 | BullMQ job exists but is `completed` or `failed` | `job.remove()`, then add again with the same `jobId`. Otherwise the old job's id silently blocks the re-add. |
 | No BullMQ job | Add it with `jobId = submission id`. |
@@ -499,7 +501,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Docker daemon / DB / disk error | Infrastructure failure, not the contestant's fault | Release the lease, throw, BullMQ retries with exponential backoff | Judged on a later attempt |
 | Retries exhausted | BullMQ moves the job to the failed set (DLQ) | `failed` handler marks the row `FAILED`; alert fires; DLQ can be replayed after the fix | Visible failure, never silent |
 | Marking `FAILED` itself fails (DB down) | Row stays `RUNNING` | Lease expires; reconciler re-queues; `attempts` cap eventually marks it `FAILED` | Bounded, never stuck forever |
-| Poison submission that crashes the worker every time | Repeated stalls | BullMQ `maxStalledCount` fails the job; reconciler's `attempts >= 5` cap marks it `FAILED` | Doesn't loop forever or starve others |
+| Poison submission that crashes the worker every time | Repeated stalls | BullMQ `maxStalledCount` fails the job and the `failed` handler writes `FAILED` / `SYSTEM_ERROR` to Postgres; if that write is lost, the reconciler's `attempts >= 5` cap marks it instead | Terminal state, shown to the contestant as `SYSTEM_ERROR`; doesn't loop forever or starve others |
+| Contestant code crashes its own sandbox (segfault, OOM-killed container) | Container exits abnormally | Treated as a `RUNTIME_ERROR` verdict and committed, not retried | One verdict, no retry loop |
 | Contestant code: infinite loop, fork bomb, memory blow-up, network access | Hostile or buggy code | Sandbox limits: CPU-time limit, 30 s container timeout, `--memory`, `--pids-limit`, `--network=none`, read-only FS | Normal verdict (TLE / runtime error), worker unaffected |
 | Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node |
 | Worker node scaled down mid-job | `SIGTERM` | Graceful shutdown finishes running containers; anything left is covered by the lease + stall detection | No lost work |
