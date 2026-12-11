@@ -1,0 +1,323 @@
+# Implementation Plan — From the Current Judge to the Target Architecture
+
+This is the task-by-task plan for moving the current project to the design in
+[`ARCHITECTURE.md`](ARCHITECTURE.md), with the demo in [`DEMO.md`](DEMO.md) as the finish line.
+
+**Rules for every phase:**
+- **The system runs end to end at the end of every phase.** No phase leaves it half-migrated.
+- **Each phase has exit criteria you can check.** A phase is done when its checks pass, not when its code is written.
+- **Merge each phase as its own branch / PR** (`phase-0-foundations`, …) and tag it (`v0.1`, …), so the git history tells the story and you can show before/after numbers.
+- **Measure before and after.** Phase 0 records the baseline; later phases report against it.
+
+---
+
+## Overview
+
+| Phase | Goal | Main deliverables | Size |
+|---|---|---|---|
+| **0. Foundations** | Run today's judge fully locally | Docker Compose with Postgres + Redis, `pg` instead of `supabase-js`, containerised API and worker, migrations, tests, baseline numbers | M |
+| **1. Correctness core** | Correct results even with duplicates and retries | `submission_log`, `claim_submission` / `commit_result`, retry vs. verdict split, CPU-time limits, idempotent submit | L |
+| **2. Durability & recovery** | Nothing lost when Redis or a worker fails | Reconciler, Redis Sentinel, first chaos tests, `verify` script | M |
+| **3. Horizontal scale & protection** | Many replicas, fair and protected | Nginx + API ×3 + worker ×N, distributed rate limiter, backpressure, scaling benchmark | M |
+| **4. Event pipeline** | Live, replayable leaderboard | Kafka, Debezium outbox connector, leaderboard service + page, outbox cleanup | L |
+| **5. Observability & demo** | Everything visible and provable | Prometheus, Grafana, OTel/Jaeger, structured logs, full chaos suite, demo mode, recording | M |
+| **6. Stretch** | Public link, autoscaling | Same compose file on a cloud VM; Kubernetes + KEDA | M |
+
+Sizes are rough relative effort (S/M/L), not time estimates.
+
+```
+0 ──► 1 ──► 2 ──► 3 ──► 4 ──► 5 ──► 6
+            │           ▲
+            └───────────┘  (3 only needs 1–2; 4 only needs 1. If you want
+                            the events work sooner, 4 can run in parallel with 2–3.)
+```
+
+**Why go local first (Phase 0) instead of fixing correctness first:** every later phase writes Postgres functions and service code. Doing that against Supabase RPC and then porting it to `pg` would mean building it twice.
+
+---
+
+## Target repo layout
+
+The layout grows into this over the phases:
+
+```
+src/
+  shared/        config.ts, db.ts (pg Pool), redis.ts (ioredis/Sentinel), logger.ts, metrics.ts, tracing.ts
+  api/           server.ts, routes/submit.ts, routes/status.ts, rateLimit.ts, rateLimit.lua
+  worker/        worker.ts, judge.ts (docker run + driver), driver.py.ts, errors.ts (InfraError, LeaseHeld)
+  reconciler/    reconciler.ts
+  leaderboard/   consumer.ts, ws.ts, rebuild.ts
+  problems/      (unchanged)
+migrations/      0001_submissions.sql, 0002_submission_log.sql, 0003_event_outbox.sql, 0004_functions.sql, …
+infra/
+  nginx/nginx.conf
+  redis/         redis.conf, sentinel.conf
+  kafka-connect/ judge-outbox.json, register-connector.sh
+  prometheus/    prometheus.yml, alerts.yml
+  grafana/       provisioning/, dashboards/judge.json
+scripts/         verify.ts, chaos/*.sh, seed.ts
+tests/           unit/, integration/
+web/             leaderboard.html
+docker-compose.yml
+Dockerfile.app   (API, worker, reconciler, leaderboard: one Node image, different commands)
+Dockerfile.judge
+```
+
+---
+
+## Phase 0 — Foundations: run today's judge fully locally
+
+**Goal:** the current behaviour, unchanged, but on local Postgres + Redis in Docker Compose, with no Supabase, Upstash, Vercel or PM2.
+
+### Tasks
+
+**0.1 Start clean**
+- [ ] Commit or stash the current uncommitted changes (`load_test.py`, `package.json`, `src/worker.ts`).
+- [ ] Create branch `phase-0-foundations`.
+- [ ] Add `tmp/` to `.gitignore`. The worker writes job files there, and it isn't ignored today.
+
+**0.2 Compose with the data stores**
+- [ ] `docker-compose.yml` with `name: judge` and one network `judge-net`.
+- [ ] `postgres:16` service: `-c wal_level=logical -c max_slot_wal_keep_size=2GB` from day one (Debezium needs it in Phase 4), named volume, healthcheck.
+- [ ] `redis:7` service (single node for now): `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction`, named volume.
+
+**0.3 Replace Supabase with `pg`**
+- [ ] Add `pg` and `@types/pg`, plus a migration tool (`node-pg-migrate`, or plain SQL run by a small script).
+- [ ] `migrations/0001_submissions.sql`: today's `submissions` table, from `src/database.types.ts`, with `unique (user_id, problem_id)`.
+- [ ] `src/shared/db.ts`: a `pg.Pool` built from `DATABASE_URL`.
+- [ ] Port the worker's existing read-then-upsert block to `pg`, **keeping its current logic** (the race is fixed in Phase 1, not here).
+- [ ] Delete `src/supabase.ts` and `src/database.types.ts`.
+
+**0.4 Containerise the services**
+- [ ] `src/shared/config.ts`: every setting from env with defaults (`DATABASE_URL`, `REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). Replaces scattered constants and `dotenv` in each file.
+- [ ] `Dockerfile.app`: one Node image for every service, each started with a different command.
+- [ ] `api` and `worker` services in compose. The worker mounts `/var/run/docker.sock` and a job directory **at the same absolute path on host and container** (`/tmp/judge-jobs:/tmp/judge-jobs`). The worker writes job files to `JOB_DIR` instead of `../tmp`. See `DEMO.md` §A.4 for why.
+- [ ] `Dockerfile.judge`: remove `linux-perf` (unused since instruction counting moved to `sys.settrace`), and pin `python:3.10-slim` by digest.
+
+**0.5 Remove the cloud setup**
+- [ ] Delete `vercel.json`, `patches/vercel_deployment.patch`, `start.sh`, and the `supabase/` folder.
+- [ ] `package.json`:
+  - remove `@supabase/supabase-js`, `pm2` and `supabase`
+  - move `typescript`, `@types/express` and `@types/node` back to `devDependencies` (they were moved for the Vercel build)
+  - replace the `start` script with `docker compose up`
+- [ ] Point `load_test.py` at `http://localhost:8080` (or the API port), with the URL from an env var or flag.
+
+**0.6 Tests and baseline**
+- [ ] Test runner (`vitest`):
+  - unit tests for scoring and `answersMatch`
+  - one integration test that submits a known-correct and a known-wrong solution to the running stack and checks the verdicts
+- [ ] Run `load_test.py` against the local stack. **Record the baseline:** throughput, p50/p95 time to verdict, error count.
+- [ ] Update `Readme`: how to run locally.
+
+### Exit criteria
+- `docker compose up` runs the judge with no cloud accounts or keys.
+- Integration test passes; verdicts and scores match what the Supabase version produced.
+- No `supabase`, `vercel` or `pm2` references left in code or `package.json`.
+- Baseline numbers saved (e.g. `docs/benchmarks.md`).
+
+---
+
+## Phase 1 — Correctness core
+
+**Goal:** results are correct even when submissions run concurrently, twice, or after retries. Still a single API and worker; correctness first, scale later.
+
+### Tasks
+
+**1.1 Schema** (`ARCHITECTURE.md` §3.4)
+- [ ] `0002_submission_log.sql`: the full table, including `idempotency_key`, `attempts`, `worker_id`, `lease_until`, `unique (user_id, idempotency_key)`, and the `(status, updated_at)` index.
+- [ ] `0003_event_outbox.sql`: Debezium-shaped columns (`aggregatetype`, `aggregateid`, `type`, `payload`). It's created now so `commit_result` has its final shape. Rows pile up harmlessly until Phase 4 reads them.
+- [ ] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
+
+**1.2 API: save before enqueue** (§3.2)
+- [ ] `POST /api/submit`:
+  - require an `Idempotency-Key` header
+  - `insert … on conflict (user_id, idempotency_key) do nothing returning id`, falling back to selecting the existing row
+  - then `queue.add('eval-job', { submissionId }, { jobId: submissionId, attempts: 5, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 3600 }, removeOnFail: { age: 86400 } })`
+  - return `202`. If the enqueue fails, still return `202`, because the reconciler (Phase 2) recovers it.
+- [ ] Job data carries only `submissionId`; the worker loads the code from Postgres, so the job is small and Postgres stays the source of truth.
+- [ ] `GET /api/submission/:id` reads `submission_log`, not BullMQ. This also removes today's "completed before returnvalue" workaround in `src/index.ts`.
+- [ ] Guards: `express.json({ limit: '64kb' })` and a maximum code length.
+
+**1.3 Worker: claim → judge → commit** (§3.6)
+- [ ] Split `src/worker.ts` into `worker.ts` (BullMQ wiring), `judge.ts` (docker run + parse + score) and `driver.py.ts` (script builder). `judge.ts` becomes a pure function of `(code, problem)` → result, so it's unit-testable.
+- [ ] Claim handling:
+  - `CLAIMED` → judge
+  - `DONE` → return without work
+  - `RUNNING` → throw `LeaseHeld`
+- [ ] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
+- [ ] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
+- [ ] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
+- [ ] Worker options: `maxStalledCount: 2`. Use `hostname` as `worker_id`.
+- [ ] Graceful shutdown: `SIGTERM` → `await worker.close()`.
+
+**1.4 Deterministic judging** (§3.6 rule 4)
+- [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop.
+- [ ] Judge image pinned by digest (done in 0.4); record the digest in config.
+
+**1.5 Tests**
+- [ ] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
+- [ ] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
+- [ ] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
+- [ ] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
+- [ ] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
+
+### Exit criteria
+- All tests above pass.
+- `scripts/verify.ts` v1 passes after a load run: no non-terminal rows, best scores match the recomputed maximum, one outbox row per `DONE`.
+- Load-test numbers recorded; compare with the Phase 0 baseline, where the extra insert should be a small cost.
+
+---
+
+## Phase 2 — Durability & recovery
+
+**Goal:** no submission is lost when Redis, a worker or the API fails partway.
+
+### Tasks
+
+**2.1 Reconciler** (§3.9)
+- [ ] `src/reconciler/reconciler.ts`, its own compose service:
+  - a **dedicated** `pg.Client` (not the pool) holding `pg_try_advisory_lock`
+  - query stale `PENDING` rows and expired `RUNNING` rows
+  - apply the decision table: attempts cap → `FAILED`/`SYSTEM_ERROR`; job waiting/active → skip; job completed/failed → `remove()` then re-add; job missing → add
+- [ ] Interval, grace period and attempts cap come from config.
+
+**2.2 Redis Sentinel** (§3.5)
+- [ ] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.
+- [ ] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `maxRetriesPerRequest: null`), used by the BullMQ queue and workers.
+
+**2.3 Fault injection and first chaos tests**
+- [ ] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.
+- [ ] `scripts/chaos/kill-worker.sh`, `scripts/chaos/kill-redis-primary.sh`.
+- [ ] `scripts/verify.ts` v2: adds an "attempts > 1" count, i.e. duplicates that were absorbed.
+
+### Exit criteria
+- With `FAULT_SKIP_ENQUEUE` on, every submission still reaches `DONE`.
+- Killing a worker mid-run, and killing the Redis primary mid-run, both end with `verify` passing and 0 lost.
+- Sentinel failover visible in the logs (`+switch-master`).
+
+---
+
+## Phase 3 — Horizontal scale & protection
+
+**Goal:** many API and worker replicas sharing the work, with fair rate limits and explicit backpressure.
+
+### Tasks
+
+**3.1 Replicas behind Nginx**
+- [ ] `infra/nginx/nginx.conf`: an upstream over `api` replicas (Docker DNS), round-robin, `client_max_body_size`, health check.
+- [ ] `X-Served-By: <hostname>` response header in the API.
+- [ ] Confirm nothing in the API or worker keeps local state that breaks with replicas, such as in-memory caches or local files outside `JOB_DIR`.
+- [ ] `docker compose up --scale api=3 --scale worker=4` works.
+
+**3.2 Distributed rate limiter** (§3.3)
+- [ ] `src/api/rateLimit.lua`: token bucket (`HMGET` tokens/timestamp, refill, take, `HSET` + `PEXPIRE`), loaded once with `SCRIPT LOAD` / `EVALSHA`.
+- [ ] Express middleware with three layers:
+  - per user
+  - per IP
+  - global backpressure from queue depth (`getWaitingCount()`, cached for 1 s, so you don't run a Redis call per request)
+- [ ] Fail open for the per-user and per-IP layers, fail closed for the global one. Send `Retry-After` and `X-RateLimit-Remaining` headers.
+- [ ] Unit tests for the Lua script against a real Redis: burst, refill, two concurrent callers taking the last token.
+
+**3.3 Load testing at scale**
+- [ ] `load_test.py`:
+  - `--rate` and `--duration` flags
+  - per-replica summary from `X-Served-By` / `judgedBy`
+  - status-code breakdown (`202` / `429` / `503`)
+  - optionally, a k6 script for constant-arrival-rate tests
+- [ ] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit.
+
+### Exit criteria
+- Requests are spread over all API replicas, and jobs over all workers (from the load-test summary).
+- The 20-requests-from-one-user test accepts exactly the bucket size across 3 replicas.
+- When the queue is above the threshold, new submits get `429`/`503` instead of growing the backlog.
+- Scaling numbers recorded.
+
+---
+
+## Phase 4 — Event pipeline (Debezium → Kafka → leaderboard)
+
+**Goal:** every result reaches a live, replayable leaderboard without Kafka ever being on the judging path.
+
+### Tasks
+
+**4.1 Kafka + Kafka Connect**
+- [ ] Compose:
+  - `kafka` (KRaft, single broker; `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`)
+  - a topic-init step creating `submission.judged` with e.g. 6 partitions
+  - `kafka-connect` using a Debezium Connect image
+- [ ] Migration: `debezium` role with `REPLICATION` and `select` on `event_outbox`.
+- [ ] `infra/kafka-connect/judge-outbox.json` (§3.8) and `register-connector.sh`, which `PUT`s the config to the Connect REST API. The register step is idempotent, so it's safe to run on every `up`.
+- [ ] Check the connector config against the docs for the Debezium version you deploy.
+
+**4.2 Leaderboard service** (§3.10)
+- [ ] `src/leaderboard/consumer.ts`: `kafkajs` consumer group `leaderboard`. For each event:
+  - compute `rank_value = round(score × 100) × 10^10 − instructions`
+  - `ZADD leaderboard:{problemId} GT rank_value userId`
+  - commit offsets **after** the Redis write
+- [ ] `src/leaderboard/ws.ts`: WebSocket server. Broadcast rank changes, sending a snapshot on connect.
+- [ ] `src/leaderboard/rebuild.ts`: rebuild the sorted set from the `submissions` table. Used for recovery and by `verify`.
+- [ ] `web/leaderboard.html`: a minimal live page.
+- [ ] Unit tests for the rank-value packing (ordering, tie-break, precision limits).
+
+**4.3 Housekeeping**
+- [ ] Daily outbox cleanup (delete rows older than 7 days), run by the reconciler service on a timer.
+- [ ] A small analytics consumer in a separate consumer group, for example counting verdicts per problem, to show independent consumers.
+
+### Exit criteria
+- Stopping Kafka for 2 minutes: judging continues; the leaderboard catches up afterwards; `verify` passes.
+- Killing Kafka Connect mid-run: Debezium resumes; consumers absorb the duplicate events; the leaderboard is correct.
+- `rebuild.ts` output matches the live sorted set.
+- `verify` v3 includes the leaderboard-vs-database check.
+
+---
+
+## Phase 5 — Observability & demo readiness
+
+**Goal:** the distribution and the recovery are visible on screen and provable by a script. This is `DEMO.md` Part A.
+
+### Tasks
+
+**5.1 Metrics**
+- [ ] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
+  - lease takeovers
+  - duplicate commits
+  - reconciler re-queues
+  - oldest PENDING age
+- [ ] Debezium lag via Kafka Connect's JMX metrics (JMX exporter), and replication-slot size via `postgres_exporter`.
+- [ ] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
+
+**5.2 Dashboards, tracing, logs**
+- [ ] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).
+- [ ] OpenTelemetry:
+  - API → BullMQ job data (`traceparent`) → worker → `event_outbox` (store `traceparent`; have Debezium's outbox router put it in a Kafka header) → leaderboard consumer
+  - Jaeger in compose
+- [ ] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
+
+**5.3 Demo tooling**
+- [ ] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.
+- [ ] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
+- [ ] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
+- [ ] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
+
+### Exit criteria
+- A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.
+- One submission's trace in Jaeger crosses every service.
+- Screen recording, screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
+- `Readme` rewritten: what it is, the architecture diagram, how to run it, the demo GIF and the numbers.
+
+---
+
+## Phase 6 — Stretch
+
+- [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
+- [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
+- [ ] **Second machine for the demo:** extra workers joined over Tailscale (`DEMO.md` Part F).
+
+---
+
+## Cross-cutting checklist (every phase)
+
+- [ ] Tests pass locally (`npm test`) and, once added, in CI (a GitHub Actions workflow running compose + tests).
+- [ ] `ARCHITECTURE.md` still matches what was built. Update it in the same PR when the implementation changes a decision.
+- [ ] Numbers for this phase recorded in `docs/benchmarks.md`.
+- [ ] Phase merged and tagged.

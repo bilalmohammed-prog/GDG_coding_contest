@@ -1,8 +1,9 @@
 # Distributed Code Judge — Target Architecture
 
 This document describes the **target** architecture for evolving the GDG contest judge
-from a single-node system (API + BullMQ worker + Supabase) into a horizontally scalable,
-fault-tolerant distributed backend. Every component below exists to solve a specific
+from a single-node system (API on Vercel + BullMQ worker + Supabase + Upstash Redis) into a
+horizontally scalable, fault-tolerant distributed backend that runs **fully locally** with
+Docker Compose (§7). Every component below exists to solve a specific
 problem; the "Why" and "Alternatives considered" sections record those decisions, and
 [§4](#4-failure-cases-and-how-the-design-handles-them) lists every failure case the design
 handles.
@@ -213,7 +214,9 @@ PENDING ──claim──► RUNNING ──commit──► DONE
 
 **Why Postgres is the source of truth:** Redis is fast but not durable enough to be the record. With every submission in `submission_log`, **Redis becomes a delivery mechanism that can always be rebuilt from Postgres.** If Redis loses jobs (crash, failover, or eviction), nothing is lost: the rows are still `PENDING`, and the reconciler re-enqueues them.
 
-**Cost:** One extra insert per submission, about 1–5 ms locally or about 20–60 ms over the network to Supabase. That's small next to judging time (0.5–30 s per submission). Measure the overhead with the load test (see §8).
+**Connections:** Services use the `pg` Node driver with a connection pool, talking to Postgres directly (no PostgREST/`supabase-js`). The reconciler keeps one dedicated long-lived connection, because its session-level advisory lock belongs to that connection (§7.2).
+
+**Cost:** One extra insert per submission, about 1–5 ms against the local Postgres container. That's small next to judging time (0.5–30 s per submission). Measure the overhead with the load test (see §8).
 
 ---
 
@@ -314,7 +317,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
    end $$;
    ```
 
-   A Postgres function runs as one transaction, so this replaces the current read-then-write code (a race between concurrent writers) and the separate Kafka publish (a dual write). Workers call it through Supabase RPC.
+   A Postgres function runs as one transaction, so this replaces the current read-then-write code (a race between concurrent writers) and the separate Kafka publish (a dual write). Workers call it with `select commit_result(…)` over their `pg` connection.
    - **Max-merge:** the best score ends up the same whatever order the writes arrive in, and repeating a write changes nothing.
    - **Conditional `DONE`:** a duplicate run commits nothing and emits no duplicate event.
    - **Event in the same transaction:** the result and the event are saved together or not at all, so an event can't be lost between them.
@@ -366,7 +369,7 @@ The topic is **partitioned by `user_id`**.
   "config": {
     "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
     "plugin.name": "pgoutput",
-    "database.hostname": "db.<project-ref>.supabase.co",
+    "database.hostname": "postgres",
     "database.port": "5432",
     "database.user": "debezium",
     "database.dbname": "postgres",
@@ -395,12 +398,11 @@ The database password comes from Kafka Connect's secrets config, not this file. 
 
 **Delivery:** Kafka Connect saves the connector's position in the WAL (its LSN) in Kafka. After a crash it resumes from the last saved position, so events published since then can be sent again: at-least-once. Consumers are idempotent (§3.10).
 
-**Requirements and risks on Supabase:**
-- Logical replication: `wal_level = logical`, a database role with replication permission, and a **direct** database connection (port 5432, not the connection pooler).
-- **Replication-slot growth.** While Debezium is stopped, Postgres keeps all WAL since the slot's position, which uses disk. Monitor slot lag (`pg_replication_slots`), alert on it, and cap it with `max_slot_wal_keep_size` if your plan allows. If the cap is hit, the slot is invalidated. Recovery: recreate the connector and rebuild the leaderboard from the `submissions` table.
-- Check that your Supabase plan allows a replication slot for an external client before building on this.
+**Requirements and risks:**
+- Logical replication: the Postgres container starts with `-c wal_level=logical`, and a `debezium` role has the `REPLICATION` attribute. Running Postgres ourselves (§7) makes this a config flag rather than a hosting-plan question.
+- **Replication-slot growth.** While Debezium is stopped, Postgres keeps all WAL since the slot's position, which uses disk. Monitor slot lag (`pg_replication_slots`), alert on it, and cap it with `-c max_slot_wal_keep_size=2GB`. If the cap is hit, the slot is invalidated. Recovery: recreate the connector and rebuild the leaderboard from the `submissions` table.
 
-**Fallback (polling relay):** If logical replication isn't available, add a `sent_at` column to `event_outbox` and run a small relay instead. It loops `select … where sent_at is null order by created_at limit 100 for update skip locked`, publishes the batch, and sets `sent_at`. The guarantees are the same (at-least-once, nothing lost), but it polls and can reorder events.
+**Fallback (polling relay):** If logical replication isn't available (for example, if this is ever moved to a managed Postgres that doesn't allow external replication slots), add a `sent_at` column to `event_outbox` and run a small relay instead. It loops `select … where sent_at is null order by created_at limit 100 for update skip locked`, publishes the batch, and sets `sent_at`. The guarantees are the same (at-least-once, nothing lost), but it polls and can reorder events.
 
 **Cleanup:** A daily job deletes outbox rows older than 7 days. Debezium has already read them from the WAL, and `tombstones.on.delete=false` stops the deletes from producing Kafka messages.
 
@@ -514,7 +516,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Kafka down | Debezium can't publish | Connector retries; Postgres keeps the WAL in the replication slot; Debezium resumes from its saved position when Kafka is back | Leaderboard is late, nothing lost |
 | Debezium / Kafka Connect crashes | Stops reading the WAL | Restarts from its last saved position (LSN); events since then are published again; consumers are idempotent (`ZADD … GT`) | Duplicate events, same leaderboard |
 | Debezium down for a long time | The replication slot holds WAL, so Postgres disk use grows | Alert on slot WAL size; `max_slot_wal_keep_size` caps it. If the cap is hit: recreate the connector and rebuild the leaderboard from `submissions` | Disk use bounded; leaderboard fully recoverable |
-| Postgres failover (managed by Supabase) | The replication slot may not survive the switch to a standby | Connector recreates its slot; any events in the gap are covered by rebuilding the leaderboard from `submissions` | Recoverable |
+| Postgres container restarts | Brief outage for every service | Data and the replication slot are on a named volume and survive the restart; services reconnect; Debezium resumes from its saved position | Brief pause, nothing lost |
+| Postgres volume lost | Source of truth gone | Restore from the nightly `pg_dump`; Redis, Kafka and the leaderboard are derived and get rebuilt from it | Data since the last dump is lost (known limit, §4.7) |
 | Debezium down while judging continues | — | Judging doesn't depend on Debezium; results and events keep committing to Postgres | Contest unaffected, leaderboard catches up |
 | Events arrive out of order | Older result processed after a newer one | `GT` only raises the value, so order doesn't matter | Correct leaderboard |
 | Same score, fewer instructions | Plain `ZADD GT score` wouldn't update | Packed `rank_value` (§3.10) puts the instruction tie-break into the one number | Efficient solution ranks higher |
@@ -544,11 +547,11 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 ### 4.7 Known limits
 
-- **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. This relies on Supabase's managed backups and high availability.
+- **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. Locally it's a single container with a named volume and a nightly `pg_dump`. The production step would be a streaming replica with automatic failover (e.g. Patroni), or a managed Postgres that allows replication slots.
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
 - **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
-- **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on Supabase's disk, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
+- **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 
 ---
 
@@ -578,6 +581,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Leaderboard ranking | Packed rank value + `ZADD GT` | `ZADD GT score` | Plain score can't express the instruction tie-break |
 | Rate limiting | Redis Lua token bucket | Per-process limiter, fixed window | Per-process limits multiply by replica count; fixed windows allow 2× boundary bursts |
 | Time limits | CPU time | Wall clock | Wall clock varies with node load, so verdicts would differ between nodes |
+| Environment | Fully local Docker Compose (same file on one VM for a live link) | Supabase + Upstash + Vercel | Chaos tests need to kill components; Debezium and Sentinel need infrastructure control; no per-command billing; serverless can't hold connections. See §7.1 |
+| Postgres access | `pg` driver, direct connections | `supabase-js` (PostgREST over HTTP) | Session advisory locks and `LISTEN/NOTIFY` need a persistent connection; real transactions; lighter than the local Supabase stack. See §7.2 |
 
 ### 6.1 Why Debezium isn't used to feed the job queue
 
@@ -594,26 +599,59 @@ Debezium is used where it fits: on the events path (§3.8), where an outage only
 
 ---
 
-## 7. Deployment
+## 7. Deployment: fully local
 
-**Local / demo:** Docker Compose with:
-- `nginx`
-- `api` ×3
-- `worker` ×N (with the host Docker socket mounted)
-- `redis` + 2 replicas + 3 Sentinels
-- `kafka` (KRaft mode, no ZooKeeper)
-- `kafka-connect` (Debezium Postgres connector with the outbox router)
-- `leaderboard`
-- `reconciler`
-- `prometheus`, `grafana`, `jaeger`
+Everything, including Postgres and Redis, runs in Docker Compose on one machine. One command starts the whole system:
 
-Postgres stays on Supabase.
+```bash
+docker compose up -d --scale api=3 --scale worker=4
+```
+
+| Was (cloud) | Becomes (local container) |
+|---|---|
+| Vercel (API) | `api` ×3 behind `nginx` |
+| Upstash Redis | `redis-primary` + 2 replicas + 3 Sentinels |
+| Supabase Postgres | `postgres:16` with `wal_level=logical`, data on a named volume |
+| PM2 | Docker Compose `--scale` |
+| — (new) | `kafka` (KRaft mode, no ZooKeeper), `kafka-connect` (Debezium), `leaderboard`, `reconciler`, `prometheus`, `grafana`, `jaeger` |
+
+Workers mount the host Docker socket to start sandboxes, plus a job directory at the same path on host and container (see `DEMO.md` §A.4 for why).
+
+### 7.1 Why fully local
+
+1. **Chaos testing needs control.** Every failure in §4 has to be triggered on demand: you can `docker kill` a local Redis primary, but not Upstash's or Supabase's.
+2. **The design needs infrastructure settings managed services restrict.** Debezium needs `wal_level=logical` and a replication slot. Sentinel needs Redis replicas you run yourself.
+3. **No usage billing.** Upstash bills per Redis command, and BullMQ workers send commands constantly, even when idle.
+4. **Benchmarks measure the design, not the network.** No 20–60 ms internet round-trips mixed into latency numbers.
+5. **Reproducible by anyone.** `git clone` + `docker compose up` runs the whole system: no accounts, keys or bills.
+6. **Serverless doesn't fit.** Vercel functions can't hold Redis connections or run as replicas behind your own load balancer.
+
+**Trade-offs:**
+- **No managed backups or HA for Postgres.** Covered by a named volume + nightly `pg_dump`; listed in §4.7.
+- **Laptop resources.** About 4–5 GB of RAM for the full stack (Kafka + Kafka Connect are the largest), plus 128 MB per running sandbox. 16 GB of RAM is comfortable.
+- **No public URL by default.** See §7.3.
+
+### 7.2 Code change: `supabase-js` → `pg`
+
+The local stack uses a plain `postgres:16` container rather than `supabase start`:
+- **Advisory locks need a persistent connection.** `supabase-js` sends each call over HTTP through PostgREST and pooled connections. A session-level `pg_try_advisory_lock` would be taken and released per request, or left on a random pooled connection, so the reconciler's lock wouldn't protect anything.
+- **Debezium connects to Postgres directly anyway.**
+- **Lighter.** The local Supabase stack starts around 10 containers (auth, storage, realtime, Studio, …) that this project doesn't use. One Postgres container is about 100 MB.
+- **More natural code.** Real transactions, `LISTEN/NOTIFY` and pool settings, instead of wrapping everything in RPC functions.
+
+The change is small. Supabase code lives only in `src/supabase.ts` and the result-saving block of `src/worker.ts`, and that block is being replaced by `commit_result` anyway. Schema changes become plain SQL migration files (e.g. `node-pg-migrate`, or `docker-entrypoint-initdb.d` for first start).
+
+### 7.3 Optional: a live public URL
+
+To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services.
 
 **Stretch:** Kubernetes (kind / k3d) with KEDA autoscaling workers on Redis queue depth.
 
 ---
 
 ## 8. Verification & Metrics
+
+> The step-by-step live demo of these tests (on one laptop) is in [`DEMO.md`](DEMO.md).
 
 - **Load test (k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
 - **Chaos tests**, one per failure in §4, run during a load test:
@@ -636,11 +674,14 @@ Postgres stays on Supabase.
 
 ## 9. Roadmap
 
+The task-by-task plan, with exit criteria for each phase, is in [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md). Summary:
+
 | Phase | Scope | Done when |
 |---|---|---|
-| 1. Correctness | `claim_submission` / `commit_result` (atomic max-merge, conditional `DONE`), retry vs. verdict split, CPU-time limits, pinned image, graceful shutdown | Concurrent same-user load test produces correct best scores; duplicate runs produce one result |
-| 2. Durability | Local Redis (AOF, noeviction), `submission_log` + idempotency key, reconciler, Sentinel | Killing Redis or a worker partway through a run loses 0 submissions |
-| 3. Scale | Docker Compose with Nginx + N APIs + N workers, distributed rate limiter, backpressure | Throughput scales with worker count; limits hold across replicas |
-| 4. Events | `event_outbox` + Debezium outbox connector on Kafka Connect (polling relay if your Supabase plan doesn't allow a replication slot), Kafka `submission.judged`, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly from a replay |
-| 5. Operations | Prometheus, Grafana, OTel tracing, k6 + the chaos test suite in §8 | Dashboard + end-to-end trace for one submission; all chaos checks pass |
-| 6. Stretch | Kubernetes + KEDA autoscaling | Workers scale automatically with queue depth |
+| 0. Foundations | Fully local Docker Compose (Postgres + Redis), `pg` instead of `supabase-js`, containerised API and worker, cloud setup removed, tests, baseline numbers | Today's judge runs with `docker compose up` and no cloud accounts |
+| 1. Correctness | `submission_log` + idempotent submit, `claim_submission` / `commit_result` (atomic max-merge, conditional `DONE`, outbox event), retry vs. verdict split, CPU-time limits, graceful shutdown | Concurrent and duplicate-run tests produce correct best scores and one result each |
+| 2. Durability | Reconciler, Redis Sentinel, fault injection, first chaos tests | Killing Redis or a worker partway through a run loses 0 submissions |
+| 3. Scale | Nginx + N APIs + N workers, distributed rate limiter, backpressure, scaling benchmark | Throughput scales with worker count; limits hold across replicas |
+| 4. Events | Kafka, Debezium outbox connector, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly |
+| 5. Operations & demo | Prometheus, Grafana, OTel tracing, structured logs, chaos suite, `verify` script, demo mode | The `DEMO.md` rehearsal passes; end-to-end trace for one submission |
+| 6. Stretch | Same compose file on one cloud VM; Kubernetes + KEDA | Public demo link; workers autoscale on queue depth |
