@@ -192,9 +192,9 @@ Dockerfile.judge
 - [x] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `failoverDetector`), used by the BullMQ queue and workers. `maxRetriesPerRequest: null` for workers (blocking commands), `1` for producers (API, reconciler) so an outage fails fast.
 
 **2.3 Fault injection and first chaos tests**
-- [ ] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.
-- [ ] `scripts/chaos/kill-worker.sh`, `scripts/chaos/kill-redis-primary.sh`.
-- [ ] `scripts/verify.ts` v2: adds an "attempts > 1" count, i.e. duplicates that were absorbed.
+- [x] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.
+- [x] `scripts/chaos/kill-worker.sh`, `scripts/chaos/kill-redis-primary.sh` (both print the measured recovery / failover time).
+- [x] `scripts/verify.ts` v2: adds an "attempts > 1" count, i.e. duplicates that were absorbed.
 
 ### Exit criteria
 - With `FAULT_SKIP_ENQUEUE` on, every submission still reaches `DONE`.
@@ -304,6 +304,8 @@ Dockerfile.judge
 - [ ] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
 - [ ] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
 - [ ] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
+
+- [ ] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.)
 
 ### Exit criteria
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.

@@ -181,6 +181,10 @@ worker.on('failed', (job, err) => {
   });
 });
 
+// BullMQ's own (duplicated) connections report through this event; without a listener
+// every reconnect during a Redis failover prints a full stack trace.
+worker.on('error', (err) => console.error(`[worker] queue connection: ${err.message}`));
+
 worker.on('ready', () => console.log(`[worker] ${WORKER_ID} ready, concurrency=${config.workerConcurrency}, lease=${config.leaseSeconds}s, redis: ${describeRedis()}`));
 
 // Graceful shutdown: close() waits for running jobs (and their containers) to finish.

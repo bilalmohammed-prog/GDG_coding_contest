@@ -29,7 +29,10 @@ export function createSubmissionQueue(
   name: string = config.queueName,
   connection: Redis = createRedis('command'),
 ): SubmissionQueue {
-  return new Queue<SubmissionJob>(name, { connection });
+  const queue = new Queue<SubmissionJob>(name, { connection });
+  // Terse log instead of a stack trace per reconnect during a Redis failover.
+  queue.on('error', (err) => console.error(`[queue] ${name}: ${err.message}`));
+  return queue;
 }
 
 export async function enqueueSubmission(queue: SubmissionQueue, submissionId: string): Promise<void> {

@@ -121,11 +121,53 @@ file are for this laptop only.**
 
 ## Phase 2 — Durability & recovery
 
-| Test | Submissions lost | Recovery time |
-|---|---|---|
-| `FAULT_SKIP_ENQUEUE=0.1` | | |
-| Kill a worker mid-run | | |
-| Kill Redis primary (Sentinel failover) | | |
+Measured 2026-12-12 on the default setup, with Redis now 1 primary + 2 replicas + 3
+Sentinels and the reconciler at its production timings (30 s interval, `PENDING` age 120 s,
+lease grace 30 s, lease 90 s). **One run per test, not three**, and back to back on one
+stack rather than from a wiped one: each run was checked with `npm run verify -- --since
+<start of run>`, which only looks at that run's rows.
+
+| Test | Submissions lost | Recovery time | `verify` |
+|---|---|---|---|
+| `FAULT_SKIP_ENQUEUE=0.1` (50 of 500 enqueues skipped) | **0** | Skipped ones `DONE` 127 – 158 s after submit (median 132 s); one reconciler pass re-queued all 50 | pass |
+| Kill a worker mid-run (`kill-worker.sh`, SIGKILL while holding 10 leases, restarted after 5 s) | **0** | All 10 terminal **139.7 s** after the kill; leases expired 84 – 91 s after it | pass, 10 rows with `attempts = 2`, 1 event each |
+| Kill the Redis primary (`kill-redis-primary.sh`) | **0** | `+switch-master` **6.9 s** after the kill (5 s `down-after` + election); judging resumed 1.3 s after it; longest gap between commits 5.5 s | pass |
+| Second failover, 100 submissions (after the log fix below) | **0** | `+switch-master` 6.7 s after the kill | pass |
+| Redis primary frozen 4 s (`docker pause`, under `down-after`, no failover) during a submit | **0** | API answered `202` in **2.009 s** (`ENQUEUE_TIMEOUT_MS`); the add landed when Redis resumed, judged with `attempts = 1` | n/a |
+
+Every run produced the same verdicts as Phase 1 (424 accepted, 59 wrong answer, 11 runtime
+error, 6 time limit), 500/500 verdicts, 0 errors in the load test.
+
+| Run (500 submissions) | Throughput | p50 / p95 time to verdict | Wall time |
+|---|---|---|---|
+| No fault, Sentinel stack | **218.5** verdicts/min | 74.6 / 128.0 s | 137.3 s |
+| Phase 1, single Redis (median of 3) | 215.2 verdicts/min | 76.4 / 126.0 s | 139.4 s |
+| `FAULT_SKIP_ENQUEUE=0.1` | 187.3 | 67.6 / 135.7 s | 160.2 s |
+| Worker killed | 182.2 | 73.4 / 128.1 s | 164.7 s |
+| Redis primary killed | 203.4 | 82.8 / 139.4 s | 147.5 s |
+
+Sentinel costs nothing measurable on the normal path (218.5 vs 215.2 verdicts/min, within
+Phase 1's run-to-run range).
+
+**Reading the recovery times.**
+- *Skipped enqueue:* the reconciler only looks at a `PENDING` row once it is 120 s old, so
+  recovery is 120 s + up to one 30 s interval + judging. The demo's shorter timings
+  (`DEMO.md` §A.3) shrink it; nothing about it is load-dependent.
+- *Killed worker:* BullMQ's stall check re-queued the 10 jobs, the restarted worker saw the
+  dead worker's lease (`LeaseHeld`, moved to delayed without using an attempt) and claimed
+  each as its lease expired, 84 – 91 s after the kill (they were claimed shortly before it).
+  The remaining ~50 s is queueing behind the backlog plus judging: 4 of the 10 were
+  time-limit submissions that run to the 30 s container limit. Recovery ≈ `LEASE_SECONDS` +
+  judge time, as designed.
+- *Redis failover:* the reconciler had nothing to re-queue: no job write happened to be lost
+  to asynchronous replication in this run. Its pass during the run found 66 stale `PENDING`
+  rows (older than 120 s, still waiting in the backlog) and correctly skipped all 66. The
+  lost-job path itself is the one the `FAULT_SKIP_ENQUEUE` run proves.
+
+**Found and fixed by these runs.** During the failover, BullMQ's internal connections
+printed a full ioredis stack trace per reconnect attempt, because nothing listened to the
+`worker`/`queue` `error` events. They now log one line each
+(`[worker] queue connection: getaddrinfo EAI_AGAIN redis-primary`).
 
 ## Phase 3 — Scale
 
