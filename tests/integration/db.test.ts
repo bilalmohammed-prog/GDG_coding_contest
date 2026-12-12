@@ -1,10 +1,16 @@
 // The submission_log state machine (migrations/0004_functions.sql), tested directly
 // against Postgres: duplicate commits, leases, concurrent best-score merges.
 //
-// Needs a migrated database: DATABASE_URL (default …@localhost:5432/judge).
+// Runs in the test database (<DATABASE_URL's db>_test, tests/helpers/testDb.ts), not
+// the stack's: its commits would otherwise reach the live leaderboard through Kafka.
 import { randomInt, randomUUID } from 'node:crypto';
+import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
-import { db } from '../../src/shared/db.js';
+// For its numeric/bigint type parsers (global in pg), as in the services.
+import '../../src/shared/db.js';
+import { testDatabaseUrl } from '../helpers/testDb.js';
+
+const db = new pg.Pool({ connectionString: testDatabaseUrl() });
 
 const PROBLEM = 'top-k-frequent';
 // These tests leave rows RUNNING or FAILED on purpose; remove them afterwards so

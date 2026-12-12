@@ -4,22 +4,34 @@
 //   2. Every best score in `submissions` equals the maximum recomputed from the DONE
 //      rows (higher score wins, fewer instructions breaks ties), and no best score
 //      exists without a DONE row behind it.
-//   3. Every DONE row has exactly one event_outbox row; no other row has any.
+//   3. Every DONE row has exactly one event_outbox row; no other row has any. Only
+//      rows judged within the outbox retention (OUTBOX_RETENTION_DAYS, minus an hour
+//      of margin) are checked: older events are deleted by the cleanup on purpose.
+//      A DONE row's updated_at and its event's created_at are the same now(), set in
+//      one commit_result transaction.
+//   4. (v3) The Redis leaderboard equals the one derived from `submissions` (every
+//      problem, every user, packed rank value). The leaderboard is eventually
+//      consistent, so this check retries for up to --wait-leaderboard seconds
+//      (default 30) before failing. Always over the whole board, whatever --since.
 //
 // Also reported, not checked (v2): rows claimed more than once (attempts > 1). Each
 // is a retry, a lease takeover or a duplicate run that the claim / conditional commit
 // absorbed; after a chaos run it shows the recovery paths were actually exercised.
 //
-// Usage: npm run verify [-- --since <ISO timestamp>]   (exit code 1 on any failure)
+// Usage: npm run verify [-- --since <ISO timestamp>] [--wait-leaderboard <s>] [--skip-leaderboard]
+//        (exit code 1 on any failure; Redis from REDIS_URL, e.g. redis://localhost:6380)
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { config } from '../src/shared/config.js';
+import { createRedis } from '../src/shared/redis.js';
+import { describeMismatch, diff, expectedFromDb, readLive } from '../src/leaderboard/store.js';
+import type { Mismatch } from '../src/leaderboard/store.js';
 
 type Check = { name: string; failures: number; detail: string[] };
 
 const SAMPLE = 5;
 
-export async function verify(databaseUrl = config.databaseUrl, since?: string): Promise<Check[]> {
+export async function verify(databaseUrl = config.databaseUrl, since?: string, retentionDays = config.outboxRetentionDays): Promise<Check[]> {
   const client = new pg.Client({ connectionString: databaseUrl });
   await client.connect();
   try {
@@ -83,9 +95,10 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string): 
          FROM submission_log l
          LEFT JOIN event_outbox o ON o.payload->>'submissionId' = l.id::text
         WHERE l.created_at >= $1
+          AND (l.status <> 'DONE' OR l.updated_at >= now() - make_interval(days => $2) + interval '1 hour')
         GROUP BY l.id, l.status
        HAVING (l.status = 'DONE' AND count(o.id) <> 1) OR (l.status <> 'DONE' AND count(o.id) > 0)`,
-      [sinceTs],
+      [sinceTs, retentionDays],
     );
     const orphanEvents = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM event_outbox o
@@ -108,7 +121,7 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string): 
           `user=${r.user_id} ${r.problem_id}: expected ${r.expected}/${r.expected_instr}, stored ${r.actual}/${r.actual_instr}`),
       },
       {
-        name: 'one outbox event per DONE row, none otherwise',
+        name: `one outbox event per DONE row, none otherwise (judged in the last ${retentionDays} days)`,
         failures: (events.rowCount ?? 0) + orphanEvents.rows[0]!.n,
         detail: [
           ...events.rows.slice(0, SAMPLE).map((r) => `${r.id} ${r.status}: ${r.n} events`),
@@ -121,10 +134,47 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string): 
   }
 }
 
+/**
+ * Check 4: the Redis leaderboard against `submissions`. Retries until they match or
+ * waitSeconds pass (the consumer may still be catching up after an outage).
+ */
+export async function verifyLeaderboard(databaseUrl = config.databaseUrl, waitSeconds = 30): Promise<Check> {
+  const client = new pg.Client({ connectionString: databaseUrl });
+  const redis = createRedis('command');
+  await client.connect();
+  const t0 = Date.now();
+  let mismatches: Mismatch[] = [];
+  let entries = 0;
+  try {
+    for (;;) {
+      const expected = await expectedFromDb(client);
+      entries = [...expected.values()].reduce((n, set) => n + set.size, 0);
+      mismatches = diff(expected, await readLive(redis));
+      if (mismatches.length === 0 || Date.now() - t0 >= waitSeconds * 1000) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } finally {
+    await client.end();
+    redis.disconnect();
+  }
+  const waited = ((Date.now() - t0) / 1000).toFixed(1);
+  return {
+    name: `Redis leaderboard matches the submissions table (${entries} entries, ${waited} s)`,
+    failures: mismatches.length,
+    detail: mismatches.slice(0, SAMPLE).map(describeMismatch),
+  };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const i = process.argv.indexOf('--since');
-  const since = i > -1 ? process.argv[i + 1] : undefined;
+  const arg = (name: string) => {
+    const i = process.argv.indexOf(name);
+    return i > -1 ? process.argv[i + 1] : undefined;
+  };
+  const since = arg('--since');
+  const wait = Number(arg('--wait-leaderboard') ?? 30);
+  const skipLeaderboard = process.argv.includes('--skip-leaderboard');
   verify(config.databaseUrl, since)
+    .then(async (checks) => (skipLeaderboard ? checks : [...checks, await verifyLeaderboard(config.databaseUrl, wait)]))
     .then((checks) => {
       for (const c of checks) {
         console.log(`[verify] ${c.failures === 0 ? 'PASS' : 'FAIL'}  ${c.name}${c.failures ? ` (${c.failures})` : ''}`);

@@ -50,6 +50,13 @@ function hostList(env: Env, name: string): { host: string; port: number }[] {
   });
 }
 
+// "a,b,c" -> ["a", "b", "c"].
+function list(env: Env, name: string, fallback: string): string[] {
+  const items = str(env, name, fallback).split(',').map((s) => s.trim()).filter((s) => s !== '');
+  if (items.length === 0) throw new Error(`Config: ${name} must not be empty`);
+  return items;
+}
+
 export function loadConfig(env: Env = process.env) {
   return {
     port: int(env, 'PORT', 3000),
@@ -146,8 +153,33 @@ export function loadConfig(env: Env = process.env) {
     // pg_try_advisory_lock key: one reconciler pass at a time across all replicas.
     reconcilerLockKey: int(env, 'RECONCILER_LOCK_KEY', 4_242_001),
 
+    // Outbox cleanup (ARCHITECTURE.md §3.8), run by the reconciler service: event_outbox
+    // rows older than this are deleted. Debezium read them from the WAL long before.
+    outboxRetentionDays: int(env, 'OUTBOX_RETENTION_DAYS', 7),
+    outboxCleanupIntervalSeconds: int(env, 'OUTBOX_CLEANUP_INTERVAL_SECONDS', 86_400),
+    // Rows per DELETE, so one cleanup never holds a long transaction.
+    outboxCleanupBatchSize: int(env, 'OUTBOX_CLEANUP_BATCH_SIZE', 5_000),
+
+    // Event pipeline (ARCHITECTURE.md §3.7, §3.10). Brokers as "host:port,…": inside
+    // compose kafka:9092; from the host the HOST listener (KAFKA_HOST_PORT, 9094).
+    kafkaBrokers: list(env, 'KAFKA_BROKERS', 'localhost:9094'),
+    kafkaTopic: str(env, 'KAFKA_TOPIC', 'submission.judged'),
+    leaderboardGroup: str(env, 'LEADERBOARD_GROUP', 'leaderboard'),
+    analyticsGroup: str(env, 'ANALYTICS_GROUP', 'analytics'),
+    // HTTP + WebSocket port of the leaderboard service (page and live updates).
+    leaderboardPort: int(env, 'LEADERBOARD_PORT', 3001),
+    // Entries per problem sent to browsers (snapshot on connect and after changes).
+    leaderboardTopN: int(env, 'LEADERBOARD_TOP_N', 50),
+    // Redis pub/sub channel: consumers announce changed problems, every WebSocket
+    // server (any replica) pushes fresh snapshots.
+    leaderboardChannel: str(env, 'LEADERBOARD_CHANNEL', 'leaderboard-updates'),
+    // At most one snapshot per problem per this many ms to each browser.
+    leaderboardPushIntervalMs: int(env, 'LEADERBOARD_PUSH_INTERVAL_MS', 250),
+
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),
+    // Static pages (web/leaderboard.html), served by the leaderboard service.
+    webDir: str(env, 'WEB_DIR', 'web'),
   };
 }
 

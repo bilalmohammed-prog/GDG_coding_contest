@@ -3,7 +3,7 @@ flowchart TB
     REC["Reconciler<br/><i>background job</i>"]
 
     PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
-    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets")]
+    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets<br/>leaderboard sets")]
 
     API -- "① rate limit" --> Q
     API -- "② save PENDING" --> PG
@@ -18,7 +18,7 @@ flowchart TB
 
     K -- "⑧ consume" --> LS["Leaderboard service"]
     K --> AN["Analytics / audit"]
-    LS --> LBZ[("Redis<br/>leaderboard")]
+    LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
     classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
@@ -26,6 +26,6 @@ flowchart TB
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
     class NG,API entry
-    class PG,Q,LBZ store
+    class PG,Q store
     class W,REC,DBZ proc
     class K,LS,AN,V events

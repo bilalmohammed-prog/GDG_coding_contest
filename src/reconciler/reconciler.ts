@@ -132,6 +132,30 @@ export async function reconcileOnce(
 }
 
 // ---------------------------------------------------------------------------
+// Outbox cleanup (ARCHITECTURE.md §3.8)
+
+/**
+ * Deletes event_outbox rows older than OUTBOX_RETENTION_DAYS, in batches so no single
+ * DELETE holds a long transaction. Debezium read them from the WAL long ago, and the
+ * publication publishes inserts only, so the deletes never reach Kafka. Idempotent:
+ * reconciler replicas may all run it. Returns the number of rows deleted.
+ */
+export async function cleanupOutbox(client: pg.Client | pg.Pool, cfg: Config = config): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const res = await client.query(
+      `DELETE FROM event_outbox WHERE id IN (
+         SELECT id FROM event_outbox
+          WHERE created_at < now() - make_interval(days => $1)
+          LIMIT $2)`,
+      [cfg.outboxRetentionDays, cfg.outboxCleanupBatchSize],
+    );
+    total += res.rowCount ?? 0;
+    if ((res.rowCount ?? 0) < cfg.outboxCleanupBatchSize) return total;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Service loop
 
 async function connect(): Promise<pg.Client> {
@@ -162,9 +186,17 @@ async function main(): Promise<void> {
     `redis: ${describeRedis()}`,
   );
 
+  // First cleanup at start-up, then every OUTBOX_CLEANUP_INTERVAL_SECONDS.
+  let nextCleanup = 0;
+
   while (!stopping) {
     try {
       client ??= await connect();
+      if (Date.now() >= nextCleanup) {
+        const deleted = await cleanupOutbox(client);
+        nextCleanup = Date.now() + config.outboxCleanupIntervalSeconds * 1000;
+        console.log(`[reconciler] outbox cleanup: deleted ${deleted} event(s) older than ${config.outboxRetentionDays} days`);
+      }
       const s = await reconcileOnce(client, queue);
       if (!s.locked) {
         console.log('[reconciler] another reconciler holds the lock, skipping this pass');

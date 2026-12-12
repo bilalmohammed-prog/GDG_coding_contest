@@ -25,3 +25,32 @@ wait_terminal() {
     sleep 1
   done
 }
+
+# Event pipeline (Phase 4) -----------------------------------------------------------
+
+# WAL the Debezium slot is holding back (Postgres keeps it until Debezium confirms).
+slot_lag() {
+  sql "SELECT coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'no slot')
+         FROM pg_replication_slots WHERE slot_name = 'judge_outbox_slot'"
+}
+
+# Total lag (messages not yet consumed) of a consumer group on submission.judged.
+group_lag() {
+  docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
+    --describe --group "$1" 2>/dev/null | awk '$2 == "submission.judged" && $6 ~ /^[0-9]+$/ { s += $6 } END { print s + 0 }'
+}
+
+connector_state() {
+  curl -fsS "localhost:${CONNECT_HOST_PORT:-8083}/connectors/judge-outbox/status" 2>/dev/null \
+    | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d["connector"]["state"], *[t["state"] for t in d["tasks"]])' 2>/dev/null \
+    || echo "unreachable"
+}
+
+done_since() { sql "SELECT count(*) FROM submission_log WHERE status = 'DONE' AND updated_at >= '$1'"; }
+
+# Host-side tools (verify, events-check) need the stack's Postgres and Redis.
+host_env() {
+  export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@localhost:${POSTGRES_HOST_PORT:-5432}/judge}"
+  export REDIS_URL="${REDIS_URL:-redis://localhost:${REDIS_HOST_PORT:-6379}}"
+  export KAFKA_BROKERS="${KAFKA_BROKERS:-localhost:${KAFKA_HOST_PORT:-9094}}"
+}

@@ -5,14 +5,16 @@ event. Contestants submit Python solutions over HTTP; the system compiles/runs e
 submission inside an isolated Docker sandbox, scores it against a reference-instruction
 benchmark, and persists the best result per contestant to Postgres.
 
-**Stack:** Node.js (TypeScript, ESM) · Express · BullMQ · Redis · Docker · PostgreSQL (`pg`) · Docker Compose
+**Stack:** Node.js (TypeScript, ESM) · Express · BullMQ · Redis · Docker · PostgreSQL (`pg`) · Debezium · Kafka · Docker Compose
 
 > **Status:** being rebuilt as a distributed system (see `ARCHITECTURE.md` and
 > `IMPLEMENTATION_PLAN.md`). Phase 0 moved it from Supabase, Upstash, Vercel and PM2 to a
 > single local Docker Compose stack with unchanged judging behaviour; Phase 1 made results
 > correct under duplicates and retries; Phase 2 made it survive a lost enqueue, a killed
 > worker and a Redis failover with nothing lost; Phase 3 put Nginx in front of several API
-> replicas and workers, with a shared rate limiter and queue backpressure. §2–§5 below describe
+> replicas and workers, with a shared rate limiter and queue backpressure; Phase 4 publishes
+> every result from a Postgres outbox through Debezium and Kafka to a live leaderboard,
+> without Kafka ever being on the judging path. §2–§5 below describe
 > the original hosted deployment and are kept as the project's history.
 
 ---
@@ -29,6 +31,10 @@ Client → nginx (:8080) ──► api ×N (Express, stateless)
                                                                                             │ host Docker socket
                                                                                             ▼
                                                                       contest-judge sandbox (per submission)
+
+postgres event_outbox ─WAL─► Debezium (Kafka Connect) ─► Kafka submission.judged ─┬─► leaderboard ─► Redis sorted sets
+                                                          (6 partitions, by user)  │   (ZADD GT)      + WebSocket /leaderboard
+                                                                                   └─► analytics (verdict counts)
 ```
 
 Postgres is the source of truth; the queue only carries submission ids and can always be
@@ -69,6 +75,15 @@ rebuilt from Postgres by the reconciler.
    finished. After 5 claims it marks the row `FAILED` / `SYSTEM_ERROR` instead, so a
    submission that crashes workers can't loop forever. Redis runs under Sentinel: if the
    primary dies, a replica is promoted in about 7 s and every client reconnects to it.
+7. **Publish** — Debezium reads the inserted `event_outbox` rows from Postgres's WAL
+   (logical replication slot) and publishes each to the Kafka topic `submission.judged`,
+   keyed by user. The leaderboard service (`src/leaderboard/`) applies each event with
+   `ZADD … GT` of a packed rank value (score, then fewer instructions), so duplicates and
+   out-of-order events are harmless, and pushes top-50 snapshots to browsers at
+   `/leaderboard` over a WebSocket. A separate `analytics` consumer group counts verdicts per
+   problem. If Kafka or Debezium is down, judging carries on and the leaderboard catches
+   up afterwards; it can always be rebuilt from `submissions` (`npm run leaderboard:rebuild`).
+   The reconciler deletes outbox rows older than 7 days.
 
 ### Sandbox constraints (per container)
 
@@ -273,14 +288,21 @@ src/
   api/         server.ts: POST /api/submit, GET /api/submission/:id, GET /healthz
   worker/      worker.ts (claim -> judge -> commit), judge.ts (docker run + scoring),
                driver.py.ts (driver script run inside the sandbox), errors.ts (InfraError, LeaseHeld)
-  reconciler/  reconciler.ts (re-queues lost / stuck submissions)
+  reconciler/  reconciler.ts (re-queues lost / stuck submissions, deletes old outbox rows)
+  leaderboard/ consumer.ts (Kafka -> ZADD GT), rank.ts (packed rank value), store.ts,
+               ws.ts (page, snapshot API, WebSocket), rebuild.ts (rebuild / --check)
+  analytics/   consumer.ts + countEvent.lua (verdict counts, duplicates counted once)
   problems/    types.ts (ProblemModule contract), index.ts (registry), topKFrequent.ts
 migrations/    numbered SQL files, applied by scripts/migrate.ts
 infra/redis/   redis.conf, sentinel.conf
-scripts/       migrate.ts, verify.ts, bench-db.ts, chaos/ (kill-worker.sh, kill-redis-primary.sh)
+infra/kafka-connect/  Dockerfile (Kafka Connect + Debezium plugin), judge-outbox.json, register-connector.sh
+web/           leaderboard.html (live page)
+scripts/       migrate.ts, verify.ts, bench-db.ts, bench-events.ts, events-check.ts,
+               chaos/ (kill-worker.sh, kill-redis-primary.sh, stop-kafka.sh, kill-kafka-connect.sh)
 tests/         unit/ and integration/ (vitest)
 docker-compose.yml   postgres, redis-primary + 2 replicas, 3 sentinels, migrate, judge-image,
-                     api, worker, reconciler
+                     api, worker, reconciler, kafka (+ topic init), kafka-connect (+ register),
+                     leaderboard, analytics
 Dockerfile.app       one Node image for api, worker, reconciler and migrate
 Dockerfile.judge     sandbox image (python:3.10-slim, pinned by digest)
 load_test.py         concurrent load test (up to 1000 submissions)
@@ -301,22 +323,28 @@ npm install
 docker compose up -d --build     # builds the images, migrates, starts everything
 WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4   # replicas behind Nginx (4 x 2 sandboxes fits 8 cores)
 curl localhost:8080/healthz      # {"ok":true}, through Nginx
+open http://localhost:8080/leaderboard   # live leaderboard (WebSocket)
+curl localhost:8083/connectors/judge-outbox/status   # Debezium connector: RUNNING
 
 npm test                         # unit + integration (integration needs the stack up)
 python load_test.py -n 500 --quiet   # load test (raise the per-IP limit first, see §10)
 scripts/rate-limit-burst.sh 20   # 20 submits from one user: 3 accepted, 17 rejected
-npm run verify                   # after a load run: nothing lost, best scores and events consistent
+npm run verify                   # after a load run: nothing lost, best scores, events and leaderboard consistent
+npm run leaderboard:rebuild -- --check   # leaderboard vs submissions (without --check: rebuild it)
 docker compose logs -f worker
 docker compose down              # add -v to delete the database and queue data
 
 # chaos, each while a load test runs, then `npm run verify`
 scripts/chaos/kill-worker.sh         # SIGKILL a worker mid-judge, prints recovery time
 scripts/chaos/kill-redis-primary.sh  # kill the Redis primary, prints failover time
+scripts/chaos/stop-kafka.sh 120      # stop Kafka 2 min: judging continues, prints catch-up time
+scripts/chaos/kill-kafka-connect.sh  # SIGKILL Debezium: nothing lost, duplicates absorbed
 ```
 
 If ports 5432 or 6379 are taken on your machine (a local Postgres or Redis), set
 `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` and point `DATABASE_URL` at the new port for the
-tests (and `REDIS_URL` for the reconciler test). See `LOCAL_SETUP.md`.
+tests and `REDIS_URL` at the new Redis port (the test setup stops if `DATABASE_URL` reaches
+a Postgres that rejects the compose credentials). See `LOCAL_SETUP.md`.
 
 ## 9. API Reference
 

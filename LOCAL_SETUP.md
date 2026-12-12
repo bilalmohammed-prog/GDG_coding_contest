@@ -1,7 +1,7 @@
 # Local setup: ports, names, credentials, commands
 
 Everything needed to run the judge stack on this machine by hand. Current as of
-Phase 2. Update it when a phase adds services or settings.
+Phase 4. Update it when a phase adds services or settings.
 
 ## TL;DR
 
@@ -48,13 +48,34 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `nginx` | `nginx:1.28-alpine` | `0.0.0.0:8080` → `80` | Entry point: round-robin over the `api` replicas (`infra/nginx/nginx.conf`) |
 | `api` | `judge-app` | none (3000 inside, reached through `nginx`) | HTTP API; scale with `--scale api=N` |
 | `worker` | `judge-app` | none | Judges submissions in Docker sandboxes |
-| `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap |
+| `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap; deletes outbox events older than 7 days (start-up, then daily) |
+| `kafka` | `apache/kafka:4.3.2` | `127.0.0.1:9094` → `9094` (HOST listener) | Single KRaft broker, auto topic creation off. Containers use `kafka:9092`. Data in `judge_kafka-data` |
+| `kafka-init` | `apache/kafka:4.3.2` | none | One-shot: creates `submission.judged` (6 partitions, LogAppendTime, 7-day retention), exits 0 |
+| `kafka-connect` | `judge-kafka-connect` (built from `infra/kafka-connect/Dockerfile`: `apache/kafka:4.3.2` + Debezium 3.7.1 Postgres plugin) | `127.0.0.1:8083` → `8083` | Kafka Connect + Debezium Postgres connector (`judge-outbox`): outbox → `submission.judged` |
+| `connect-register` | `curlimages/curl:8.17.0` | none | One-shot: `PUT`s `infra/kafka-connect/judge-outbox.json` (idempotent), exits 0 |
+| `leaderboard` | `judge-app` | none (3001 inside, reached through `nginx` at `/leaderboard`) | Kafka consumer (group `leaderboard`) → `leaderboard:{problemId}` sorted sets; live page + WebSocket |
+| `analytics` | `judge-app` | none | Kafka consumer (group `analytics`): verdicts per problem, duplicate-event counter |
 
 Postgres and Redis are bound to `127.0.0.1` only. Nginx on 8080 listens on all interfaces.
 Every API response carries `X-Served-By: <container hostname>`.
 
 Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
 api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
+Events: kafka healthy → kafka-init exits 0 → leaderboard, analytics, and kafka-connect (also
+after migrate) → connect-register once Connect answers. Nothing on the judging path waits for
+the event services.
+
+**Event pipeline checks.**
+
+```bash
+curl -s localhost:8083/connectors/judge-outbox/status | jq '.connector.state, .tasks[].state'  # RUNNING RUNNING
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+  --topic submission.judged --from-beginning --property print.key=true --max-messages 5
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group leaderboard
+docker compose exec postgres psql -U postgres -d judge -c \
+  "SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS held FROM pg_replication_slots"
+open http://localhost:8080/leaderboard                     # live page
+```
 
 **Replicas.** `WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4` (4 workers × 2 sandboxes = this laptop's 8 physical cores; with more, the extra workers refuse to start and log why). Nginx re-resolves
 `api` at request time (cached 5 s), so scaling up or down, or rebuilding the api
@@ -81,6 +102,10 @@ queued jobs; Postgres is the source of truth and the reconciler re-queues them.
 | What | From the host | Inside `judge-net` (containers) |
 |---|---|---|
 | Postgres | `postgres://postgres:postgres@localhost:5433/judge` | `postgres://postgres:postgres@postgres:5432/judge` |
+| Postgres (Debezium) | | user `debezium`, password `debezium` (`DEBEZIUM_DB_PASSWORD`): `REPLICATION` + `SELECT` on `event_outbox` only |
+| Kafka | `localhost:9094` | `kafka:9092` |
+| Kafka Connect REST | `http://localhost:8083` | `http://kafka-connect:8083` |
+| Leaderboard | `http://localhost:8080/leaderboard` (page), `/leaderboard/api/<problemId>` (JSON), `ws://localhost:8080/leaderboard/ws?problem=<id>` | `http://leaderboard:3001` |
 | Redis | `redis://localhost:6380` (`redis-primary` only) | via Sentinel: `REDIS_SENTINELS=sentinel-1:26379,sentinel-2:26379,sentinel-3:26379` |
 | API | `http://localhost:8080` | `http://api:3000` |
 
@@ -149,6 +174,16 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `SANDBOX_CPUSET` | empty | | **Local benchmarks only.** Pins sandboxes to these CPUs (`--cpuset-cpus`), e.g. one per physical performance core, for reproducible verdicts near the limit |
 | `JUDGE_IMAGE_ID` | empty | | Expected image ID (`sha256:…`); if set, the worker refuses to start with a different image |
 | `MIGRATIONS_DIR` | `migrations` | | Where `migrate` finds SQL files |
+| `OUTBOX_RETENTION_DAYS` | `7` | `${OUTBOX_RETENTION_DAYS:-7}` (reconciler) | Outbox events older than this are deleted; `verify` checks events only inside this window |
+| `OUTBOX_CLEANUP_INTERVAL_SECONDS` / `OUTBOX_CLEANUP_BATCH_SIZE` | `86400` / `5000` | | Cleanup period (first run at start-up) and rows per `DELETE` |
+| `KAFKA_BROKERS` | `localhost:9094` | `kafka:9092` (leaderboard, analytics) | Brokers, `host:port,…` |
+| `KAFKA_TOPIC` | `submission.judged` | | Event topic |
+| `LEADERBOARD_GROUP` / `ANALYTICS_GROUP` | `leaderboard` / `analytics` | | Consumer groups |
+| `LEADERBOARD_PORT` | `3001` | `3001` | Leaderboard HTTP + WebSocket port |
+| `LEADERBOARD_TOP_N` | `50` | | Entries per problem sent to browsers |
+| `LEADERBOARD_CHANNEL` | `leaderboard-updates` | | Redis pub/sub channel: consumers announce changed problems to every WebSocket server |
+| `LEADERBOARD_PUSH_INTERVAL_MS` | `250` | | At most one snapshot per problem per interval |
+| `WEB_DIR` | `web` | | Static pages (`leaderboard.html`) |
 
 Compose-only (picks the host ports):
 
@@ -157,6 +192,10 @@ Compose-only (picks the host ports):
 | `POSTGRES_HOST_PORT` | `5432` | `5433` |
 | `REDIS_HOST_PORT` | `6379` | `6380` |
 | `API_HOST_PORT` | `8080` | `8080` (Nginx) |
+| `KAFKA_HOST_PORT` | `9094` | `9094` (host listener, also advertised to host clients) |
+| `CONNECT_HOST_PORT` | `8083` | `8083` (Kafka Connect REST) |
+| `DEBEZIUM_DB_PASSWORD` | `debezium` | must match the role's password in `migrations/0006_debezium.sql` |
+| `SCHEDULED_REBALANCE_MAX_DELAY_MS` | `0` in compose (Connect's own default 300000) | keep `0` with one Connect worker: otherwise the connector stays unassigned for 5 min after Kafka or Connect restarts |
 
 Host-side tools:
 
@@ -164,7 +203,9 @@ Host-side tools:
 |---|---|---|
 | `JUDGE_URL` | `http://localhost:8080` | integration test, `load_test.py` (or `--url`) |
 | `DATABASE_URL` | see above, **set to `…@localhost:5433/judge`** | integration test, `npm run migrate`, `verify`, chaos scripts use `docker compose exec` instead |
-| `REDIS_URL` | `redis://localhost:6379`, **set to `redis://localhost:6380`** | reconciler integration test (uses a throwaway queue) |
+| `REDIS_URL` | `redis://localhost:6379`, **set to `redis://localhost:6380`** | integration tests (throwaway queue / per-run keys), `verify` (leaderboard check), `leaderboard:rebuild` |
+| `TEST_DATABASE_URL` | `DATABASE_URL` with `_test` appended to the database name (`judge_test`) | integration tests that commit results directly (`db.test.ts`, `leaderboard.test.ts`). Created and migrated by `tests/setup/global.ts`. Debezium doesn't capture it, so test commits never reach the live leaderboard |
+| `KAFKA_BROKERS` | `localhost:9094` | `scripts/bench-events.ts` |
 | `CHAOS_TIMEOUT_SECONDS` | 600 / 60 | chaos scripts: how long to wait for recovery / failover |
 
 Note: without `DATABASE_URL`, the integration test connects to port 5432, which is
@@ -172,11 +213,12 @@ this machine's native Postgres, not the stack's.
 
 ## Volumes, mounts, images
 
-- Named volumes: `judge_pgdata` (Postgres data), `judge_redis-primary-data`, `judge_redis-replica-1-data`, `judge_redis-replica-2-data` (Redis AOF). Sentinels keep their rewritten config in an anonymous `/data` volume. `docker compose down -v` deletes all of them.
+- Named volumes: `judge_pgdata` (Postgres data, including the Debezium replication slot), `judge_redis-primary-data`, `judge_redis-replica-1-data`, `judge_redis-replica-2-data` (Redis AOF), `judge_kafka-data` (Kafka log, including Connect's offsets/config topics). Sentinels keep their rewritten config in an anonymous `/data` volume. `docker compose down -v` deletes all of them.
 - Worker mounts:
   - `/var/run/docker.sock`: starts sandbox containers on the host's Docker daemon. The worker runs as `root` to use it.
   - `/tmp/judge-jobs:/tmp/judge-jobs`: same path on both sides, because the host daemon resolves the sandbox's `-v` paths on the host. Created as root on first start. Each job's folder is deleted afterwards.
-- Images: `judge-app` (`Dockerfile.app`: node:22-bookworm-slim pinned by digest, plus the Docker CLI), `contest-judge` (`Dockerfile.judge`: python:3.10-slim pinned by digest).
+- Nginx mounts `infra/nginx/nginx.conf` as a single file. Most editors save by replacing the file, and the running container keeps the old one, so `nginx -s reload` changes nothing. After editing it, run `docker compose up -d --no-deps --force-recreate nginx`.
+- Images: `judge-app` (`Dockerfile.app`: node:22-bookworm-slim pinned by digest, plus the Docker CLI), `contest-judge` (`Dockerfile.judge`: python:3.10-slim pinned by digest), `judge-kafka-connect` (`infra/kafka-connect/Dockerfile`: `apache/kafka:4.3.2` + the Debezium Postgres plugin, pinned by SHA-256).
 
 ## Running outside Docker (dev)
 
@@ -217,5 +259,14 @@ docker compose logs -f reconciler sentinel-1     # recovery and failover events
 scripts/chaos/kill-worker.sh [replica=1] [restart_after=5]   # prints recovery time
 scripts/chaos/kill-redis-primary.sh [restart_after=15]       # prints failover time
 FAULT_SKIP_ENQUEUE=0.1 docker compose up -d api              # 10% lost enqueues (set back to 0 after!)
+
+# Event pipeline (Phase 4). Host-side tools need the stack's Postgres/Redis/Kafka:
+export DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge REDIS_URL=redis://localhost:6380
+npm run verify                                     # v3: + leaderboard vs submissions (waits up to 30 s)
+npm run leaderboard:rebuild -- --check             # diff the live board against submissions
+npm run leaderboard:rebuild                        # rebuild it (safe while the consumer runs)
+npx tsx scripts/bench-events.ts --duration 120     # commit->Kafka, commit->leaderboard p50/p95
+scripts/chaos/stop-kafka.sh [down_seconds=120]     # during a load test: catch-up time, events lost
+scripts/chaos/kill-kafka-connect.sh [restart_after=15]  # duplicates absorbed, events lost
 npm run typecheck
 ```

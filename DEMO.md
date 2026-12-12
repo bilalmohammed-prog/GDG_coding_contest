@@ -93,7 +93,7 @@ curl -s localhost:8080/healthz                     # through Nginx
 curl -s localhost:8083/connectors/judge-outbox/status | jq .connector.state   # "RUNNING"
 ```
 
-- [ ] Reset data: truncate `submission_log`, `submissions`, `event_outbox`; delete the leaderboard key in Redis.
+- [ ] Reset data: truncate `submission_log`, `submissions`, `event_outbox`; then `npm run leaderboard:rebuild` (deletes every `leaderboard:*` set with nothing behind it) and delete the `analytics:*` keys in Redis.
 - [ ] Open the browser tabs: Grafana dashboard, Jaeger, leaderboard page.
 - [ ] Open the terminals: (1) load test, (2) chaos commands, (3) `docker compose logs -f sentinel-1 reconciler`.
 - [ ] Do one dry submission and check it reaches the leaderboard.
@@ -164,7 +164,7 @@ docker kill judge-redis-primary
 ### Step 6 — Kafka goes down; judging doesn't care (1.5 min)
 
 ```bash
-docker stop judge-kafka
+docker compose stop kafka     # or: scripts/chaos/stop-kafka.sh 120 (prints the catch-up time)
 ```
 
 **Show:**
@@ -179,10 +179,10 @@ docker stop judge-kafka
   ```
 
 ```bash
-docker start judge-kafka
+docker compose start kafka
 ```
 
-**Show:** Debezium lag spikes, then drains, and the leaderboard jumps to the correct state.
+**Show:** Debezium lag spikes, then drains, and the leaderboard jumps to the correct state (measured: every event consumed ~12 s after Kafka is back, `docs/benchmarks.md` Phase 4).
 
 **Say:** "Kafka is only on the events path. Results and events are committed together in Postgres, and Debezium reads them from the change log once Kafka is back. That's the transactional outbox. It's also why I didn't use Debezium to feed the job queue: then this outage would have stopped judging."
 

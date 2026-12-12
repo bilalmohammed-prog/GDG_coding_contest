@@ -398,12 +398,72 @@ Nginx: killing one of the 3 API replicas during 150 sequential submits gave **15
 
 ## Phase 4 — Events
 
+Measured 2026-12-12 on the same laptop: 3 API replicas behind Nginx, 2 workers ×
+`WORKER_CONCURRENCY=4`, `RATE_LIMIT_IP_PER_MIN` / `RATE_LIMIT_IP_BURST` = 100000 (one-IP
+load test). Pipeline: `commit_result` → `event_outbox` → Debezium 3.7.1 (Kafka Connect
+4.3.2, one worker) → Kafka 4.3.2 (one broker, 6 partitions) → `leaderboard` and
+`analytics` consumer groups (kafkajs 2.2.4). Load: `load_test.py --rate R --duration D`, the
+usual solution mix (about half accepted). One run per row.
+
 | Metric | Value |
 |---|---|
-| Commit-to-Kafka lag (Debezium), p50 / p95 | |
-| Commit-to-leaderboard latency, p95 | |
-| Kafka stopped 2 min: events lost / catch-up time | |
-| Kafka Connect killed: events lost / duplicate events absorbed | |
+| Commit-to-Kafka lag (Debezium), p50 / p95 | **512 / 842 ms** (p99 901, max 924; n=120) |
+| Commit-to-leaderboard latency, p95 | **847 ms** (p50 541, max 926; n=97) |
+| Kafka stopped 2 min: events lost / catch-up time | **0 lost** / **≤ 9 s** after Kafka started (final run, 200 submissions; 5 min 3 s before the rebalance fix, see below) |
+| Kafka Connect killed: events lost / duplicate events absorbed | **0 lost** / **7 duplicates** absorbed (final run; 9 in the first); both consumers drained 25.4 s after the kill (15 s of it deliberately down) |
+
+**Latency** (`scripts/bench-events.ts`, 120 submissions at 2/s). Both times run from
+`judgedAt` (`now()` in the `commit_result` transaction) to the Kafka broker's append time
+and to the leaderboard's pub/sub notice after its `ZADD`. Nearly all of it is Debezium's
+batching. Kafka to leaderboard adds only a few ms (p95 842 → 847 ms). Leaderboard n is
+97 of 120 because zero-score verdicts never rank. A first attempt sent 200 at 2/s with
+the default per-IP limit (30/min): 121 got `429` and only 79 were judged (p50 492 / p95
+898 ms, consistent with the 120-run).
+
+**Kafka stopped 2 min** (`scripts/chaos/stop-kafka.sh 120`, 200 submissions at 1/s).
+Judging never paused: **126 submissions were judged while Kafka was down**, and the
+replication slot grew to 1.8 MB holding their WAL. When Kafka came back, **all 174 events
+since the stop arrived** (`events-check`: 0 missing), and the leaderboard matched
+`submissions` (`rebuild --check`: 0 differences). But they arrived **5 min 3 s** after
+Kafka started, not seconds. The Connect worker had lost its group coordinator, revoked its
+own connector and task, and rejoined as a new member. Connect then held the work for
+`scheduled.rebalance.max.delay.ms` (default 5 min), the grace period for a returning
+worker in a multi-worker cluster. With a single worker there's nobody to wait for, so
+compose now sets it to 0. Rerun with the fix (8 submissions, all judged while Kafka was
+down, so the backlog was small; the time is dominated by Connect rejoining): **all events
+consumed 11.8 s after Kafka started**, 0 missing, leaderboard 0 differences.
+
+**Kafka Connect SIGKILLed** (`scripts/chaos/kill-kafka-connect.sh 15`, 200 submissions at
+1/s, with the fix). Connector and task `RUNNING` again 21.0 s after the kill (15 s down +
+~6 s start), every event consumed at 22.9 s. Debezium replayed **9 events** published after
+its last saved WAL position (saved every 10 s); the analytics consumer counted them as
+duplicates and the leaderboard's `ZADD GT` made them no-ops. `verify` v3 after the run:
+all 4 checks pass (leaderboard vs `submissions`: 519 entries, 0 differences).
+
+**Compared with earlier phases.** Phase 4 adds nothing to the judging path: `commit_result`
+already wrote the outbox row in the same transaction since Phase 1, and Debezium reads it
+from the WAL afterwards. So judging throughput and time to verdict weren't re-measured
+(Phase 3: 282.4 verdicts/min at 2 workers × 10 sandboxes; Phase 0 baseline in its
+section). The new numbers are the event path's: under 1 s from commit to leaderboard at
+p95, and outages of Kafka or Connect cost lag only, never results. The Kafka-stop run showed
+this directly: 126 submissions judged during the 2-minute outage.
+
+**Final runs on the final code** (finish-phase, 2026-12-13, 200 submissions at 1/s each,
+`verify --since <start>` after each: all 4 checks pass, 200/200 DONE, 0 claimed twice):
+
+- *Kafka stopped 2 min:* 126 judged while it was down, slot grew to 1.9 MB. The analytics
+  consumer had every event 5.9 s after Kafka started. The leaderboard group still showed
+  lag 137 at that moment; `rebuild --check` 9 s after the start found 0 differences, so the
+  leaderboard caught up within 9 s. (The script then counted only the analytics group; it
+  now also waits for both groups' lag to reach 0, checked every ~3 s.) 200/200 events
+  delivered; 4 duplicates absorbed, events Connect sent again after reconnecting.
+- *Kafka Connect SIGKILLed* (15 s down): `RUNNING` again 21.0 s after the kill, both
+  consumer groups drained at 25.4 s, 7 duplicates absorbed, 0 lost, leaderboard 0
+  differences.
+
+Before any load: `snapshot.mode=initial` published the 5903 outbox events already in
+Postgres from Phases 1–3; both consumer groups reached lag 0 and the leaderboard matched
+`submissions` (515 entries) without a rebuild.
 
 ## Phase 5 — Full demo run
 
