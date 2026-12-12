@@ -11,7 +11,8 @@ benchmark, and persists the best result per contestant to Postgres.
 > `IMPLEMENTATION_PLAN.md`). Phase 0 moved it from Supabase, Upstash, Vercel and PM2 to a
 > single local Docker Compose stack with unchanged judging behaviour; Phase 1 made results
 > correct under duplicates and retries; Phase 2 made it survive a lost enqueue, a killed
-> worker and a Redis failover with nothing lost. §2–§5 below describe
+> worker and a Redis failover with nothing lost; Phase 3 put Nginx in front of several API
+> replicas and workers, with a shared rate limiter and queue backpressure. §2–§5 below describe
 > the original hosted deployment and are kept as the project's history.
 
 ---
@@ -19,18 +20,28 @@ benchmark, and persists the best result per contestant to Postgres.
 ## 1. How It Works
 
 ```
-Client → api (Express, :8080) ──① save PENDING──► postgres (submission_log) ◄── reconciler
-            │                                         ▲   claim / commit_result      │ re-queues
-            └──② enqueue { submissionId }──► BullMQ (Redis primary ◄────────────────┘ lost work
-                                              + 2 replicas, 3 Sentinels) ──► worker
-                                                                               │  host Docker socket
-                                                                               ▼
-                                                         contest-judge sandbox (per submission)
+Client → nginx (:8080) ──► api ×N (Express, stateless)
+                            │ ⓪ rate limit (token buckets + queue depth, in Redis)
+                            │ ① save PENDING ──────────► postgres (submission_log) ◄── reconciler
+                            │                              ▲  claim / commit_result     │ re-queues
+                            └ ② enqueue { submissionId } ─► BullMQ (Redis primary ◄─────┘ lost work
+                                                            + 2 replicas, 3 Sentinels) ──► worker ×N
+                                                                                            │ host Docker socket
+                                                                                            ▼
+                                                                      contest-judge sandbox (per submission)
 ```
 
 Postgres is the source of truth; the queue only carries submission ids and can always be
 rebuilt from Postgres by the reconciler.
 
+0. **Enter** — Nginx spreads requests round-robin over the API replicas (each response
+   says which in `X-Served-By`). Before anything is saved, `POST /api/submit` passes the
+   rate limiter (`src/api/rateLimit.ts`): `503` while more than `QUEUE_MAX_WAITING` (1000)
+   jobs are waiting (backpressure), `429` when the client's IP bucket (30/min) or the
+   user's bucket (5/min, burst 3) is empty. The buckets live in Redis and are updated by
+   one Lua script, so the limits hold across all replicas. If Redis is unreachable the
+   per-user/IP limits are skipped; the queue-depth limit keeps its last value for 10 s,
+   then rejects.
 1. **Submit** — `POST /api/submit` validates the payload (`Idempotency-Key` header, code
    length, known `problemId`), **saves** the submission to `submission_log` as `PENDING`,
    then enqueues a BullMQ job carrying only `{ submissionId }` (`jobId` = the id) and
@@ -288,10 +299,12 @@ Needs Docker with Compose v2, plus Node 22 for the tests. No cloud accounts or k
 ```bash
 npm install
 docker compose up -d --build     # builds the images, migrates, starts everything
-curl localhost:8080/healthz      # {"ok":true}
+docker compose up -d --scale api=3 --scale worker=4   # replicas behind Nginx
+curl localhost:8080/healthz      # {"ok":true}, through Nginx
 
 npm test                         # unit + integration (integration needs the stack up)
-python load_test.py -n 500 --quiet   # load test
+python load_test.py -n 500 --quiet   # load test (raise the per-IP limit first, see §10)
+scripts/rate-limit-burst.sh 20   # 20 submits from one user: 3 accepted, 17 rejected
 npm run verify                   # after a load run: nothing lost, best scores and events consistent
 docker compose logs -f worker
 docker compose down              # add -v to delete the database and queue data
@@ -317,7 +330,9 @@ the same key returns the same submission)
   "user_id": 1
 }
 ```
-→ `202 { "status": "QUEUED", "submissionId": "6f1c…" }`
+→ `202 { "status": "QUEUED", "submissionId": "6f1c…" }`, with `X-RateLimit-Remaining`.
+Rejections: `429` (per-user or per-IP limit) or `503` (queue backlog full), both with
+`Retry-After`; retry with the same `Idempotency-Key`. `400`/`413` for invalid payloads.
 
 **`GET /api/submission/:id`**
 →
@@ -329,9 +344,11 @@ the same key returns the same submission)
   "score": 16.25,
   "instructions": 48213,
   "error": null,
-  "attempts": 1
+  "attempts": 1,
+  "judgedBy": "c0c4ea89581f:1:d75bf9cd"
 }
 ```
+`judgedBy` is the worker that last claimed it (`hostname:pid:random`).
 `status` is `PENDING`, `RUNNING`, `DONE` or `FAILED`. A `FAILED` submission has verdict
 `SYSTEM_ERROR`: the judge failed, not the contestant's code.
 
@@ -343,8 +360,14 @@ throughput, the verdict breakdown and p50/p95 time to verdict.
 
 ```bash
 pip install httpx                # or use a virtualenv
-python load_test.py -n 500 --quiet            # against http://localhost:8080
+# every request comes from one IP: raise the per-IP limit on the stack first
+RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000 docker compose up -d --scale api=3 --scale worker=4
+python load_test.py -n 500 --quiet            # burst, against http://localhost:8080
+python load_test.py --rate 20 --duration 60   # constant arrival rate
 python load_test.py --url http://host:8080    # or JUDGE_URL=...
 ```
+
+The summary also shows the `202`/`429`/`503` breakdown and how submits spread over the
+API replicas (`X-Served-By`) and jobs over the workers (`judgedBy`).
 
 Measured numbers for each phase are in `docs/benchmarks.md`.

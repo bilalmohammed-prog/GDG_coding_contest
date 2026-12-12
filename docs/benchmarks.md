@@ -214,7 +214,48 @@ sharing. So identical nodes are not enough for reproducible verdicts: a node mus
 run more sandbox CPU than it has physical cores (`ARCHITECTURE.md` §4.7). Scores of the
 unaffected submissions don't change (opcode counts).
 
-API submit rate during the burst: 101 req/s (2 workers), 96 req/s (4 workers), lower than
+### Confirmation runs (`/finish-phase 3`, same day, same stack, not wiped)
+
+Each exit criterion run again, after all the code changes, each checked with
+`npm run verify -- --since <start of run>`. `npm test`: 122/122 pass.
+
+| Exit criterion | Run | Result |
+|---|---|---|
+| Requests spread over all API replicas, jobs over all workers | 500 submissions, 3 APIs, 4 workers | APIs **167 / 167 / 166**; workers **129 / 125 / 125 / 121**; 500/500 verdicts, 0 errors, `verify` pass |
+| 20 requests from one user accept exactly the bucket size across 3 replicas | `scripts/rate-limit-burst.sh 20`, default limits (burst 3) | **3 × `202`, 17 × `429`**; 1 accepted + 5–6 rejected on each of the 3 replicas |
+| Above the threshold, new submits get `429`/`503` instead of growing the backlog | `QUEUE_MAX_WAITING=100`, 1 worker, `--rate 20 --duration 60` | **301 × `202`, 899 × `503`**, 0 errors; waiting count 99 – 112 (max 112) for the whole minute; `verify` pass |
+| Scaling numbers recorded | | Table above, plus this run: 4 workers **300.3** verdicts/min, p50 / p95 51.6 / 93.2 s |
+
+The confirmation 4-worker run had **7** near-limit verdict flips (417 accepted vs 424),
+the first run 10: how many cross the limit depends on which cores the sandboxes land on.
+
+The backpressure confirmation run spread submits 430 / 430 / 340 over the APIs, not
+evenly: the run recreated the API containers (to apply `QUEUE_MAX_WAITING`), Nginx's
+first lookup failed while no `api` container existed, and it kept a removed container's
+address for ~25 s. 14 requests timed out connecting to it (then 2 s,
+`proxy_connect_timeout`) and were resent to a live replica; none failed. The timeout is
+now 500 ms; two more `--force-recreate` trials converged in ~6 s with one 0.5 s request
+and 0 errors. Recorded as a known limit in `ARCHITECTURE.md` §3.1 (workaround:
+`nginx -s reload` after recreating every replica).
+
+### Against earlier phases (500 submissions, 1 worker unless stated)
+
+| Run | Throughput (verdicts/min) | p50 / p95 time to verdict | Errors |
+|---|---|---|---|
+| Phase 0 baseline (single API and Redis, wall-clock limits) | 232.2 | 67.9 / 116.6 s | 0 |
+| Phase 1 (median of 3) | 215.2 | 76.4 / 126.0 s | 0 |
+| Phase 2, no fault (Sentinel) | 216.2 | 74.9 / 127.6 s | 0 |
+| **Phase 3, 1 worker** (Nginx, 3 APIs, limiter) | **211.0** | 76.0 / 128.3 s | 0 |
+| **Phase 3, 2 workers** | **282.4** (+30% vs Phase 0) | 53.4 / 97.0 s | 0 |
+| **Phase 3, 4 workers** (2 runs) | **291.0, 300.3** (+25 – 29%) | 53.3 / 95.6 s; 51.6 / 93.2 s | 0 |
+
+At one worker Phase 3 matches Phase 2 (−2%, inside run-to-run noise; Phase 1's three runs
+spanned 4.5 verdicts/min): Nginx, three APIs and the limiter add no measurable cost to
+judging. The gap to Phase 0 is Phase 1's (CPU-time limits, explained there). Extra
+workers help until this laptop's CPU is full; past that, the gain needs more machines.
+
+API submit rate during the burst: 101 req/s (2 workers), 96 req/s (4 workers), 92 req/s
+(4 workers, confirmation), lower than
 Phase 2's 134 req/s through one API without Nginx. Not explained yet: these bursts compete
 with up to 40 running sandboxes for a pinned CPU, and the client is one Python process.
 Worth re-measuring on an idle stack (Phase 5, with per-hop metrics).

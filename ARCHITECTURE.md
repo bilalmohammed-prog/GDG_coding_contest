@@ -91,7 +91,7 @@ npx mmdc -i docs/architecture.mmd -o docs/architecture.png -s 2 -b white
 
 The numbers match the diagram.
 
-1. **Check rate limit.** The API runs an atomic Lua token-bucket check in Redis (per user, per IP, global).
+1. **Check rate limit.** The API checks the queue depth (global backpressure, `503`), then runs an atomic Lua token-bucket check in Redis per IP and per user (`429`) (§3.3).
 2. **Save as PENDING.** The API inserts a `PENDING` row into `submission_log`. The client's `Idempotency-Key` is stored with it, so a retried request returns the same submission instead of creating a second one. From this point on, the submission cannot be lost.
 3. **Enqueue.** The API adds a BullMQ job with `jobId = submission_log.id` and returns `202 { submissionId }`.
 4. **Pull job.** A worker takes the job from the queue.
@@ -120,7 +120,7 @@ The numbers match the diagram.
 **As built (`infra/nginx/nginx.conf`):**
 - `server api:3000 resolve` with Docker's DNS (`valid=5s`): Nginx re-resolves the replica list, so `--scale api=N` and restarted containers need no reload.
 - Health checks are **passive** (`max_fails=1 fail_timeout=5s`); active checks are an Nginx Plus feature.
-- After a moment when `api` resolved to nothing (all replicas recreated at once during a rebuild), Nginx kept the old addresses for up to ~30 s: one replica served all traffic, with no failed requests. A normal recreate converged in under 1 s with no errors.
+- **Known limit, re-resolution after recreating every replica.** Recreating all `api` containers at once (any `docker compose up` that changes them) leaves Nginx on old addresses until its next lookup: measured ~6 s in two `--force-recreate` trials. If the lookup lands in the moment when the name has no records, it fails (`could not be resolved`) and Nginx keeps the old addresses for ~25–30 s (seen twice). In every case 0 requests failed: a connect to a removed container times out after `proxy_connect_timeout` (500 ms, lowered from 2 s for this) and the request goes to the next replica, but a new replica gets no traffic until the next good lookup. Workaround: `docker compose exec nginx nginx -s reload` after recreating every replica. Scaling up or down, or restarting one replica, isn't affected.
 - `proxy_next_upstream error timeout non_idempotent`: when a replica dies, the request, `POST /api/submit` included, is resent to another one. Resending a POST is safe only because submits carry an `Idempotency-Key` (§3.2): if the dead replica had already saved the row, the resend returns the same `submissionId`. Measured: killing one of 3 replicas during 150 submits gave 150 × `202`.
 - The API sets `X-Served-By: <hostname>` and trusts one proxy hop (`TRUST_PROXY=1`) for the client address used by the per-IP limit.
 
@@ -571,7 +571,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 - **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. Locally it's a single container with a named volume and a nightly `pg_dump`. The production step would be a streaming replica with automatic failover (e.g. Patroni), or a managed Postgres that allows replication slots.
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
-- **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
+- **While the rate-limiter's Redis is down**, per-user and per-IP limits aren't enforced (fail-open). The global limit still protects the workers: it trusts the last known queue depth for 10 s, then rejects new submits with `503`. Since the buckets share the queue's Sentinel Redis, a long Redis outage means `503`s rather than `202`s accepted for the reconciler.
+- **Backpressure overshoots by up to a second of traffic.** Each API replica caches the waiting count for 1 s, so the backlog can pass `QUEUE_MAX_WAITING` briefly (112–115 for a threshold of 100 at 20 submits/s).
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
 - **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). The same happens on one machine that runs more sandbox CPU than it has physical cores: with 4 workers × 10 sandboxes × 0.5 CPU on the 12-thread laptop, 10 of 500 submissions crossed the 1.5 s limit that they passed at 1–2 workers (`docs/benchmarks.md`, Phase 3). So `WORKER_CONCURRENCY` × replicas per node × 0.5 should stay at or below the node's physical cores when verdicts near the limit matter. Scores (opcode counts) are unaffected.
 - **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
