@@ -9,7 +9,10 @@ ENV PUPPETEER_SKIP_DOWNLOAD=1
 
 FROM base AS build
 COPY package.json package-lock.json ./
-RUN npm ci
+# npm's download cache lives in a BuildKit cache mount: it survives failed builds and
+# cache-busting package.json edits, so a retry after a network error resumes instead
+# of downloading everything again.
+RUN --mount=type=cache,target=/root/.npm npm ci --fetch-retries=5 --fetch-retry-maxtimeout=120000
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 COPY scripts ./scripts
@@ -18,7 +21,7 @@ RUN npm run build
 FROM base AS runtime
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --fetch-retries=5 --fetch-retry-maxtimeout=120000
 # Docker CLI only (no daemon): the worker starts sandboxes through the host's
 # socket, mounted at /var/run/docker.sock.
 COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker

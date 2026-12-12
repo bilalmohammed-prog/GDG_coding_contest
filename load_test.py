@@ -14,6 +14,7 @@ import math
 import os
 import statistics
 import time
+import uuid
 import httpx
 
 BASE_URL = os.environ.get("JUDGE_URL", "http://localhost:8080")
@@ -10748,9 +10749,12 @@ async def send_submission(client, index, code):
     }
 
     try:
+        # One key per submission attempt: if this request is retried, the API
+        # returns the same submissionId instead of creating a second one.
         response = await client.post(
             API_URL,
             json=payload,
+            headers={"Idempotency-Key": str(uuid.uuid4())},
             timeout=10.0,
         )
 
@@ -10776,8 +10780,14 @@ async def send_submission(client, index, code):
 
 
 def _result_payload(data):
-    result = data.get("result")
-    return result if isinstance(result, dict) else {}
+    """Verdict fields from GET /api/submission/:id (reads submission_log)."""
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "status": data.get("verdict"),
+        "score": data.get("score"),
+        "error": data.get("error"),
+    }
 
 
 # ============================================================
@@ -10855,25 +10865,18 @@ async def poll_submission(client, index, submission_id, queued_at):
             continue
 
         last_data = data
-        state = data.get("state")
+        state = data.get("status")
         result = _result_payload(data)
 
-        # BullMQ (and this API) can report state=completed a moment before
-        # returnvalue is persisted. Treating that as terminal produced the
-        # "-" / "completed" rows: status fell back to r["state"], score was
-        # None. Keep polling until the result payload is actually present.
-        if state == "completed" and not result:
-            await asyncio.sleep(POLL_INTERVAL)
-            continue
-
-        if state in ("completed", "failed"):
+        # DONE = judged (any verdict); FAILED = the judge itself failed (SYSTEM_ERROR).
+        if state in ("DONE", "FAILED"):
             return {
                 "index": index,
                 "id": submission_id,
                 "state": state,
                 "status": result.get("status"),
                 "score": result.get("score"),
-                "error": result.get("error") or data.get("failedReason"),
+                "error": result.get("error"),
                 "poll_history": history,
                 "latency_s": time.time() - queued_at,
                 "verdict_at": time.time(),
@@ -10882,7 +10885,7 @@ async def poll_submission(client, index, submission_id, queued_at):
         await asyncio.sleep(POLL_INTERVAL)
 
     result = _result_payload(last_data or {})
-    last_state = (last_data or {}).get("state")
+    last_state = (last_data or {}).get("status")
     return {
         "index": index,
         "id": submission_id,
@@ -10997,7 +11000,7 @@ async def main():
 
     # Time to verdict: only submissions that reached a terminal state.
     finished = [r for r in results if "latency_s" in r]
-    errors = TOTAL_SUBMISSIONS - sum(1 for r in finished if r["state"] == "completed")
+    errors = TOTAL_SUBMISSIONS - sum(1 for r in finished if r["state"] == "DONE")
     print("\n" + "-" * 90)
     print("⏱  TIME TO VERDICT (submit sent -> verdict seen)")
     print("-" * 90)

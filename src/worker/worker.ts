@@ -1,80 +1,191 @@
-// BullMQ worker: judges each submission, then saves the best score.
-import { Worker } from 'bullmq';
+// BullMQ worker: claim -> judge -> commit (ARCHITECTURE.md §3.6).
+//
+// The job carries only the submission id. Everything about the submission, and
+// every state change, goes through Postgres (claim_submission / commit_result /
+// release_submission / mark_failed). Workers never write submissions or
+// event_outbox directly (CLAUDE.md invariant #3).
+import { execFile } from 'node:child_process';
+import os from 'node:os';
+import util from 'node:util';
+import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
+import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import { redisConnection } from '../shared/queue.js';
+import type { SubmissionJob } from '../shared/queue.js';
+import { InfraError, LeaseHeld } from './errors.js';
 import { judgeSubmission } from './judge.js';
+import type { JudgeResult } from './judge.js';
 
-type SubmissionJob = {
-  code: string;
-  language: string;
-  problemId: string;
-  user_id: number;
-  timestamp: number;
-};
+// Lease > container timeout + start-up and DB time (CLAUDE.md invariant #5).
+const LEASE_MARGIN_SECONDS = 15;
+if (config.leaseSeconds <= config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS) {
+  console.error(
+    `[worker] LEASE_SECONDS (${config.leaseSeconds}) must exceed CONTAINER_TIMEOUT_SECONDS ` +
+    `(${config.containerTimeoutSeconds}) + ${LEASE_MARGIN_SECONDS}s, or slow jobs get taken over`,
+  );
+  process.exit(1);
+}
 
-// ------------------------------------------------------------
-// Ported from the hosted (pre-rewrite) version with the SAME logic: read the
-// current best, compare in Node, then upsert if better.
-//
-// Known race (fixed in Phase 1 by commit_result): two jobs for the
-// same user can both read the old row, and the slower write wins
-// even if its score is worse. Errors are logged, not thrown, as before.
-// ------------------------------------------------------------
-async function saveIfBetter(jobId: string, userId: number, problemId: string, score: number, instructions: number) {
+// Record which judge image this worker uses; with JUDGE_IMAGE_ID set, refuse to
+// judge with any other (ARCHITECTURE.md §3.6 rule 4).
+async function checkJudgeImage(): Promise<void> {
+  let id: string;
   try {
-    const { rows } = await db.query<{ score: number; instruction_count: number | null }>(
-      'SELECT score, instruction_count FROM submissions WHERE user_id = $1 AND problem_id = $2',
-      [userId, problemId],
-    );
-    const existing = rows[0];
-    console.log(`[DB] Job #${jobId} user=${userId} score=${score} instructions=${instructions}`);
-
-    const isBetter =
-      !existing ||
-      score > existing.score ||
-      (score === existing.score && instructions < (existing.instruction_count ?? Infinity));
-    if (!isBetter) return;
-
-    await db.query(
-      `INSERT INTO submissions (user_id, problem_id, score, instruction_count)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (user_id, problem_id)
-       DO UPDATE SET score = EXCLUDED.score, instruction_count = EXCLUDED.instruction_count`,
-      [userId, problemId, score, instructions],
-    );
-    console.log(`[DB] UPSERT SUCCESS job=${jobId} user=${userId} score=${score}`);
+    const { stdout } = await util.promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', config.judgeImage]);
+    id = stdout.trim();
   } catch (err) {
-    console.error(`[Worker] Failed to persist submission #${jobId}:`, (err as Error).message);
+    console.error(`[worker] cannot inspect judge image ${config.judgeImage}: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  if (config.judgeImageId && id !== config.judgeImageId) {
+    console.error(`[worker] judge image ${config.judgeImage} is ${id}, expected JUDGE_IMAGE_ID=${config.judgeImageId}`);
+    process.exit(1);
+  }
+  console.log(`[worker] judge image ${config.judgeImage} = ${id}`);
+}
+await checkJudgeImage();
+
+// One process per container, so hostname:pid names the lease holder.
+export const WORKER_ID = `${os.hostname()}:${process.pid}`;
+
+type ClaimStatus = 'CLAIMED' | 'DONE' | 'RUNNING' | 'FAILED' | 'PENDING' | 'MISSING';
+type SubmissionRow = { code: string; language: string; problem_id: string; lease_until: Date | null };
+
+export type ProcessResult =
+  | { outcome: 'committed'; result: JudgeResult }
+  | { outcome: 'duplicate'; result: JudgeResult }
+  | { outcome: 'skipped' };
+
+async function claim(id: string): Promise<ClaimStatus> {
+  const { rows } = await db.query<{ status: ClaimStatus }>(
+    'SELECT claim_submission($1, $2, $3) AS status', [id, WORKER_ID, config.leaseSeconds],
+  );
+  return rows[0]!.status;
+}
+
+async function loadSubmission(id: string): Promise<SubmissionRow> {
+  const { rows } = await db.query<SubmissionRow>(
+    'SELECT code, language, problem_id, lease_until FROM submission_log WHERE id = $1', [id],
+  );
+  const row = rows[0];
+  if (!row) throw new InfraError(`Submission ${id} vanished after claim`);
+  return row;
+}
+
+// Contestant-facing failures that need no sandbox: a verdict, committed once.
+function precheck(row: SubmissionRow): JudgeResult | null {
+  if (row.language !== 'python') {
+    return { status: 'RUNTIME_ERROR', output: '', error: `Unsupported language: ${row.language}`, instructions: 0, score: 0 };
+  }
+  if (!PROBLEM_REGISTRY[row.problem_id]) {
+    return { status: 'RUNTIME_ERROR', output: '', error: `Unknown problemId: ${row.problem_id}`, instructions: 0, score: 0 };
+  }
+  return null;
+}
+
+async function processSubmission(id: string): Promise<ProcessResult> {
+  // A DB error here propagates: nothing is claimed yet, BullMQ retries.
+  const status = await claim(id);
+  switch (status) {
+    case 'CLAIMED':
+      break;
+    case 'DONE':
+      console.log(`[worker] ${id} already DONE, skipping`);
+      return { outcome: 'skipped' };
+    case 'RUNNING': {
+      const { lease_until } = await loadSubmission(id);
+      throw new LeaseHeld(id, lease_until);
+    }
+    case 'MISSING':
+      // No row: retrying can never help.
+      throw new UnrecoverableError(`Submission ${id} does not exist`);
+    default:
+      throw new InfraError(`Unexpected claim status ${status} for ${id}`);
+  }
+
+  // We hold the lease. On any error from here on, give it back and rethrow, so
+  // the retry can claim at once instead of waiting for the lease to expire.
+  try {
+    const row = await loadSubmission(id);
+    const result = precheck(row)
+      ?? await judgeSubmission({ submissionId: id, code: row.code, problem: getProblem(row.problem_id) });
+
+    const { rows } = await db.query<{ committed: boolean }>(
+      'SELECT commit_result($1, $2, $3, $4, $5) AS committed',
+      [id, result.status, result.score, result.instructions, result.error || null],
+    );
+    const committed = rows[0]!.committed;
+    if (!committed) {
+      console.warn(`[worker] duplicate run for ${id}: already committed, result discarded`);
+      return { outcome: 'duplicate', result };
+    }
+    console.log(`[worker] ${id}: ${result.status} score=${result.score} instructions=${result.instructions}`);
+    return { outcome: 'committed', result };
+  } catch (err) {
+    const released = await db.query<{ ok: boolean }>('SELECT release_submission($1, $2) AS ok', [id, WORKER_ID])
+      .then((r) => r.rows[0]?.ok ?? false)
+      .catch((releaseErr: Error) => {
+        console.error(`[worker] could not release ${id}: ${releaseErr.message}`);
+        return false;
+      });
+    console.error(`[worker] ${id} failed (${(err as Error).name}, released=${released}): ${(err as Error).message}`);
+    throw err;
   }
 }
 
-export const worker = new Worker<SubmissionJob>(
+// Another worker's live lease: wait until it expires instead of retrying with
+// backoff. Moving the job to delayed uses no attempt (attempts are for infra
+// errors), and retries exactly when a takeover becomes possible: by then the holder
+// has committed (claim returns DONE) or died (claim succeeds).
+const LEASE_RETRY_SLACK_MS = 1_000;
+
+async function processJob(job: Job<SubmissionJob>, token?: string): Promise<ProcessResult> {
+  try {
+    return await processSubmission(job.data.submissionId);
+  } catch (err) {
+    if (!(err instanceof LeaseHeld)) throw err;
+    const retryAt = (err.leaseUntil?.getTime() ?? Date.now() + config.jobBackoffMs) + LEASE_RETRY_SLACK_MS;
+    console.log(`[worker] ${job.data.submissionId} leased elsewhere, retrying at ${new Date(retryAt).toISOString()}`);
+    await job.moveToDelayed(retryAt, token);
+    throw new DelayedError();
+  }
+}
+
+export const worker = new Worker<SubmissionJob, ProcessResult>(
   config.queueName,
-  async (job: Job<SubmissionJob>) => {
-    const { code, language, problemId, user_id } = job.data;
-    const jobId = job.id ?? 'unknown';
-    console.log(`[Worker PID=${process.pid}] Executing submission #${jobId} (problem=${problemId})`);
-
-    const result = await judgeSubmission({ jobId, code, language, problemId });
-
-    // Zero-score results are never stored (unchanged behaviour).
-    if (result.score > 0) {
-      await saveIfBetter(jobId, user_id, problemId, result.score, result.instructions);
-    }
-
-    console.log(
-      `[Worker] Finished #${jobId}: ${result.status} | Score: ${result.score} | ` +
-      `Instructions: ${result.instructions} | Error: ${result.error}`,
-    );
-    return result;
+  processJob,
+  {
+    connection: redisConnection,
+    concurrency: config.workerConcurrency,
+    // A job whose worker keeps dying is failed after 2 stalls (poison submission).
+    maxStalledCount: 2,
   },
-  { connection: redisConnection, concurrency: config.workerConcurrency },
 );
 
+// Fires on every failed attempt; only the final one (job now in the failed set,
+// the DLQ) marks the row FAILED, shown to the contestant as SYSTEM_ERROR.
+worker.on('failed', (job, err) => {
+  if (!job) return;
+  void (async () => {
+    const state = await job.getState();
+    if (state !== 'failed') return; // will be retried
+    const id = job.data.submissionId;
+    const reason = `${err.name}: ${err.message}`.slice(0, 2000);
+    const { rows } = await db.query<{ ok: boolean }>('SELECT mark_failed($1, $2, $3) AS ok', [id, 'SYSTEM_ERROR', reason]);
+    console.error(`[worker] ${id} FAILED after ${job.attemptsMade} attempts (marked=${rows[0]?.ok}): ${reason}`);
+  })().catch((markErr: Error) => {
+    // Row stays RUNNING/PENDING; the reconciler (Phase 2) recovers it.
+    console.error(`[worker] could not mark ${job.data.submissionId} FAILED: ${markErr.message}`);
+  });
+});
+
+worker.on('ready', () => console.log(`[worker] ${WORKER_ID} ready, concurrency=${config.workerConcurrency}, lease=${config.leaseSeconds}s`));
+
+// Graceful shutdown: close() waits for running jobs (and their containers) to finish.
 async function shutdown(signal: string) {
-  console.log(`[Worker] ${signal} received, closing`);
+  console.log(`[worker] ${signal} received, finishing running jobs`);
   await worker.close();
   await db.end();
   process.exit(0);

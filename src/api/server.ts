@@ -1,62 +1,109 @@
+// HTTP API: validate, save the submission to Postgres, then enqueue it
+// (save before enqueue: CLAUDE.md invariant #2). Status reads Postgres, never BullMQ.
 import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { config } from '../shared/config.js';
-import { submissionQueue } from '../shared/queue.js';
+import { db } from '../shared/db.js';
+import { enqueueSubmission } from '../shared/queue.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 
-const app = express();
-app.use(express.json());
+export const app = express();
+app.use(express.json({ limit: '64kb' }));
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+const SUPPORTED_LANGUAGES = new Set(['python']);
 
-// 1. Submit Code Route
+type SubmitBody = { code?: unknown; language?: unknown; problemId?: unknown; user_id?: unknown };
+
 app.post('/api/submit', async (req, res) => {
-  const { code, language, problemId, user_id } = req.body;
-
-  if (!code || !language || !problemId || !user_id) {
-    return res.status(400).json({ error: 'Missing code, language, problemId, or user_id' });
+  const idempotencyKey = req.get('Idempotency-Key');
+  if (!idempotencyKey || idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    return res.status(400).json({ error: `Idempotency-Key header required (1-${MAX_IDEMPOTENCY_KEY_LENGTH} chars)` });
   }
 
+  const { code, language, problemId, user_id: userId } = (req.body ?? {}) as SubmitBody;
+  if (typeof code !== 'string' || !code || typeof language !== 'string' || typeof problemId !== 'string') {
+    return res.status(400).json({ error: 'Missing code, language, problemId, or user_id' });
+  }
+  if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'user_id must be a positive integer' });
+  }
+  if (code.length > config.maxCodeLength) {
+    return res.status(413).json({ error: `Code longer than ${config.maxCodeLength} characters` });
+  }
+  if (!SUPPORTED_LANGUAGES.has(language)) {
+    return res.status(400).json({ error: `Unsupported language: ${language}` });
+  }
   if (!PROBLEM_REGISTRY[problemId]) {
     return res.status(400).json({ error: `Unknown problemId: ${problemId}` });
   }
 
-  const job = await submissionQueue.add('eval-job', {
-    code,
-    language,
-    problemId,
-    user_id,
-    timestamp: Date.now(),
-  });
+  // 1. Save. A retried request (same user + key) returns the original row.
+  let submissionId: string;
+  let status: string;
+  try {
+    const inserted = await db.query<{ id: string }>(
+      `INSERT INTO submission_log (user_id, problem_id, idempotency_key, code, language)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id, idempotency_key) DO NOTHING
+       RETURNING id`,
+      [userId, problemId, idempotencyKey, code, language],
+    );
+    const fresh = inserted.rows[0];
+    if (fresh) {
+      submissionId = fresh.id;
+      status = 'PENDING';
+    } else {
+      const existing = await db.query<{ id: string; status: string }>(
+        'SELECT id, status FROM submission_log WHERE user_id = $1 AND idempotency_key = $2',
+        [userId, idempotencyKey],
+      );
+      const row = existing.rows[0];
+      if (!row) throw new Error('idempotent row vanished');
+      submissionId = row.id;
+      status = row.status;
+    }
+  } catch (err) {
+    console.error('[api] could not save submission:', (err as Error).message);
+    return res.status(503).json({ error: 'Storage unavailable, retry with the same Idempotency-Key' });
+  }
 
-  return res.json({
-    status: 'QUEUED',
-    submissionId: job.id,
-  });
+  // 2. Enqueue. Only PENDING rows need a job; a retry of a request whose first
+  // enqueue failed re-adds it here (safe: jobId dedup). If Redis is down the row
+  // is already saved, so still accept: the reconciler (Phase 2) enqueues it later.
+  if (status === 'PENDING') {
+    try {
+      await enqueueSubmission(submissionId);
+    } catch (err) {
+      console.error(`[api] enqueue failed for ${submissionId} (row saved):`, (err as Error).message);
+    }
+  }
+
+  return res.status(202).json({ status: 'QUEUED', submissionId });
 });
 
-// 2. Poll Status Route (Optional endpoint to check job state)
 app.get('/api/submission/:id', async (req, res) => {
-  const job = await submissionQueue.getJob(req.params.id);
-
-  if (!job) {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
     return res.status(404).json({ error: 'Submission not found' });
   }
-
-  const state = await job.getState();
-
-  // BullMQ can report state=completed a moment before returnvalue
-  // is fully persisted. Re-fetch once if we see that race.
-  let returnvalue = job.returnvalue;
-  if (state === 'completed' && !returnvalue) {
-    const refreshed = await submissionQueue.getJob(req.params.id);
-    returnvalue = refreshed?.returnvalue ?? null;
+  try {
+    const { rows } = await db.query<{
+      id: string; status: string; verdict: string | null; score: number | null;
+      instructions: number | null; error: string | null; attempts: number;
+    }>(
+      `SELECT id, status, verdict, score, instructions, error, attempts
+         FROM submission_log WHERE id = $1`,
+      [id],
+    );
+    const row = rows[0];
+    if (!row) return res.status(404).json({ error: 'Submission not found' });
+    return res.json(row);
+  } catch (err) {
+    console.error('[api] status lookup failed:', (err as Error).message);
+    return res.status(503).json({ error: 'Storage unavailable' });
   }
-
-  return res.json({
-    id: job.id,
-    state,
-    result: returnvalue || null,
-    failedReason: job.failedReason || null,
-  });
 });
 
 // Liveness probe for the compose healthcheck.
@@ -64,9 +111,22 @@ app.get('/healthz', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(config.port, () => {
-  console.log(`🚀 API Server running on http://localhost:${config.port}`);
+// Body-parser errors: oversized body -> 413, malformed JSON -> 400.
+app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, next: NextFunction) => {
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Request body too large' });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Malformed JSON' });
+  next(err);
 });
 
+const server = app.listen(config.port, () => {
+  console.log(`[api] listening on http://localhost:${config.port}`);
+});
 
-export default app;
+async function shutdown(signal: string) {
+  console.log(`[api] ${signal} received, closing`);
+  server.close();
+  await db.end();
+  process.exit(0);
+}
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

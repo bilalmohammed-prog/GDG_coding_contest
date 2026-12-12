@@ -28,3 +28,13 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ PORT: '-1' })).toThrow(/PORT/);
   });
 });
+
+describe('loadConfig: Phase 1 settings', () => {
+  it('defaults keep the lease longer than the container timeout', () => {
+    const c = loadConfig({});
+    expect(c.leaseSeconds).toBe(90);
+    expect(c.leaseSeconds).toBeGreaterThan(c.containerTimeoutSeconds);
+    expect(c.maxCodeLength).toBe(50_000);
+    expect(c.jobAttempts).toBe(5);
+  });
+});

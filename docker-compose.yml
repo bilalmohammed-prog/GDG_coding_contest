@@ -95,6 +95,8 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
       CONTAINER_TIMEOUT_SECONDS: ${CONTAINER_TIMEOUT_SECONDS:-30}
       JOB_DIR: /tmp/judge-jobs
+      # Local benchmarks only: pin sandboxes to these CPUs (LOCAL_SETUP.md).
+      SANDBOX_CPUSET: ${SANDBOX_CPUSET:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Same absolute path on host and container: the host daemon resolves the

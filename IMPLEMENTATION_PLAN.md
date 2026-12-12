@@ -123,43 +123,47 @@ Dockerfile.judge
 
 ### Tasks
 
-**1.1 Schema** (`ARCHITECTURE.md` §3.4)
-- [ ] `0002_submission_log.sql`: the full table, including `idempotency_key`, `attempts`, `worker_id`, `lease_until`, `unique (user_id, idempotency_key)`, and the `(status, updated_at)` index.
-- [ ] `0003_event_outbox.sql`: Debezium-shaped columns (`aggregatetype`, `aggregateid`, `type`, `payload`). It's created now so `commit_result` has its final shape. Rows pile up harmlessly until Phase 4 reads them.
-- [ ] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
+**1.1 Schema** (`ARCHITECTURE.md` §3.4) (`submission_log.user_id` is `bigint` to match `submissions`; the lease length is a `claim_submission` parameter from `LEASE_SECONDS`.)
+- [x] `0002_submission_log.sql`: the full table, including `idempotency_key`, `attempts`, `worker_id`, `lease_until`, `unique (user_id, idempotency_key)`, and the `(status, updated_at)` index.
+- [x] `0003_event_outbox.sql`: Debezium-shaped columns (`aggregatetype`, `aggregateid`, `type`, `payload`). It's created now so `commit_result` has its final shape. Rows pile up harmlessly until Phase 4 reads them.
+- [x] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
 
 **1.2 API: save before enqueue** (§3.2)
-- [ ] `POST /api/submit`:
+- [x] `POST /api/submit`:
   - require an `Idempotency-Key` header
   - `insert … on conflict (user_id, idempotency_key) do nothing returning id`, falling back to selecting the existing row
   - then `queue.add('eval-job', { submissionId }, { jobId: submissionId, attempts: 5, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 3600 }, removeOnFail: { age: 86400 } })`
   - return `202`. If the enqueue fails, still return `202`, because the reconciler (Phase 2) recovers it.
-- [ ] Job data carries only `submissionId`; the worker loads the code from Postgres, so the job is small and Postgres stays the source of truth.
-- [ ] `GET /api/submission/:id` reads `submission_log`, not BullMQ. This also removes today's "completed before returnvalue" workaround in `src/index.ts`.
-- [ ] Guards: `express.json({ limit: '64kb' })` and a maximum code length.
+- [x] Job data carries only `submissionId`; the worker loads the code from Postgres, so the job is small and Postgres stays the source of truth.
+- [x] `GET /api/submission/:id` reads `submission_log`, not BullMQ. This also removes today's "completed before returnvalue" workaround in `src/index.ts`.
+- [x] Guards: `express.json({ limit: '64kb' })` and a maximum code length.
 
 **1.3 Worker: claim → judge → commit** (§3.6)
-- [ ] Split `src/worker.ts` into `worker.ts` (BullMQ wiring), `judge.ts` (docker run + parse + score) and `driver.py.ts` (script builder). `judge.ts` becomes a pure function of `(code, problem)` → result, so it's unit-testable.
-- [ ] Claim handling:
+- [x] Split `src/worker.ts` into `worker.ts` (BullMQ wiring), `judge.ts` (docker run + parse + score) and `driver.py.ts` (script builder). `judge.ts` becomes a pure function of `(code, problem)` → result, so it's unit-testable.
+- [x] Claim handling:
   - `CLAIMED` → judge
   - `DONE` → return without work
   - `RUNNING` → throw `LeaseHeld`
-- [ ] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
-- [ ] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
-- [ ] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
-- [ ] Worker options: `maxStalledCount: 2`. Use `hostname` as `worker_id`.
-- [ ] Graceful shutdown: `SIGTERM` → `await worker.close()`.
+- [x] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
+- [x] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
+- [x] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
+- [x] Worker options: `maxStalledCount: 2`. Use `hostname:pid` as `worker_id` (one name per worker process).
+- [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
-- [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
-- [ ] Judge image pinned by digest (done in 0.4); record the digest in config.
+- [x] Per-test time limit uses CPU time: `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork, a 6 s per-test wall limit for code that sleeps; replacing `signal.alarm`. Verdicts are the same on identical nodes (CPU time varies with core speed); `SANDBOX_CPUSET` pins sandboxes for local benchmarks only. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
+- [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**
-- [ ] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
-- [ ] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
-- [ ] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
-- [ ] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
-- [ ] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
+- [x] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one. (Done at the `commit_result` level in `tests/integration/db.test.ts`, which controls the scores exactly; the load runs cover it end to end through `verify`.)
+- [x] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
+- [x] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
+- [x] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
+- [x] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
+
+**1.6 Verification tooling** (§8)
+- [x] `scripts/verify.ts` v1 (`npm run verify`): no non-terminal rows, every best score equals the maximum recomputed from `DONE` rows, exactly one outbox row per `DONE` row and none otherwise.
+- [x] `scripts/bench-db.ts`: p50/p95 of the `submission_log` insert and of `commit_result`, idle and under load.
 
 ### Exit criteria
 - All tests above pass.
@@ -311,6 +315,7 @@ Dockerfile.judge
 
 - [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
 - [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
+- [ ] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change.
 - [ ] **Second machine for the demo:** extra workers joined over Tailscale (`DEMO.md` Part F).
 
 ---
