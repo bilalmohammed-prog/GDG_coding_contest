@@ -57,10 +57,8 @@ Startup order: postgres + redis-primary healthy → sentinels healthy, migrate e
 api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
 
 **Replicas.** `docker compose up -d --scale api=3 --scale worker=4`. Nginx re-resolves
-`api` every 5 s, so scaling up or down needs no Nginx restart. After an `up` that
-recreates **every** api container (new image or env), run
-`docker compose exec nginx nginx -s reload`: otherwise Nginx can keep the old addresses
-for up to ~30 s (nothing fails, but the new replicas get no traffic; `ARCHITECTURE.md` §3.1). A replica killed with
+`api` at request time (cached 5 s), so scaling up or down, or rebuilding the api
+containers, needs no Nginx restart: new replicas get traffic within ~4 s. A replica killed with
 `docker kill` stays down (Docker treats it as a manual stop) until `docker start`.
 
 **Who is primary.** The compose names are only the starting roles. After a failover

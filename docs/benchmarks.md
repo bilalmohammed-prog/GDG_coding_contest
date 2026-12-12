@@ -233,10 +233,8 @@ The backpressure confirmation run spread submits 430 / 430 / 340 over the APIs, 
 evenly: the run recreated the API containers (to apply `QUEUE_MAX_WAITING`), Nginx's
 first lookup failed while no `api` container existed, and it kept a removed container's
 address for ~25 s. 14 requests timed out connecting to it (then 2 s,
-`proxy_connect_timeout`) and were resent to a live replica; none failed. The timeout is
-now 500 ms; two more `--force-recreate` trials converged in ~6 s with one 0.5 s request
-and 0 errors. Recorded as a known limit in `ARCHITECTURE.md` §3.1 (workaround:
-`nginx -s reload` after recreating every replica).
+`proxy_connect_timeout`) and were resent to a live replica; none failed. Fixed after
+these runs: see "Nginx re-resolution" below.
 
 ### Against earlier phases (500 submissions, 1 worker unless stated)
 

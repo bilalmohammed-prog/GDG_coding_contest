@@ -210,7 +210,7 @@ Dockerfile.judge
 ### Tasks
 
 **3.1 Replicas behind Nginx**
-- [x] `infra/nginx/nginx.conf`: an upstream over `api` replicas (Docker DNS, `resolve` so scaling needs no reload), round-robin, `client_max_body_size`, passive health check, POST retry on the next replica (safe thanks to the idempotency key).
+- [x] `infra/nginx/nginx.conf`: requests spread over the `api` replicas (Docker DNS, upstream name in a variable so it is resolved at request time: scaling and rebuilds need no reload; measured faster than an `upstream … resolve` block), `client_max_body_size`, passive health check, POST retry on the next replica (safe thanks to the idempotency key).
 - [x] `X-Served-By: <hostname>` response header in the API; the status endpoint returns `judgedBy` (`worker_id`).
 - [x] Confirm nothing in the API or worker keeps local state that breaks with replicas, such as in-memory caches or local files outside `JOB_DIR`. Checked: the API keeps only its Postgres pool and Redis connection; the worker writes only `JOB_DIR/job_<submission id>`, unique per submission, so workers sharing the host directory never collide. The reconciler already uses an advisory lock.
 - [x] `docker compose up --scale api=3 --scale worker=4` works. Requests split 10/10/10 over 3 APIs; 150 submits judged 38/38/38/36 over 4 workers; killing an API mid-loop gave 150/150 `202`.
