@@ -147,7 +147,7 @@ Dockerfile.judge
 - [x] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
 - [x] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
 - [x] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
-- [x] Worker options: `maxStalledCount: 2`. Use `hostname` as `worker_id`.
+- [x] Worker options: `maxStalledCount: 2`. Use `hostname:pid` as `worker_id` (one name per worker process).
 - [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
@@ -155,7 +155,7 @@ Dockerfile.judge
 - [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**
-- [x] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
+- [x] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one. (Done at the `commit_result` level in `tests/integration/db.test.ts`, which controls the scores exactly; the load runs cover it end to end through `verify`.)
 - [x] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
 - [x] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
 - [x] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.

@@ -275,6 +275,8 @@ docker compose up -d --build     # builds the images, migrates, starts api + wor
 curl localhost:8080/healthz      # {"ok":true}
 
 npm test                         # unit + integration (integration needs the stack up)
+python load_test.py -n 500 --quiet   # load test
+npm run verify                   # after a load run: nothing lost, best scores and events consistent
 docker compose logs -f worker
 docker compose down              # add -v to delete the database and queue data
 ```

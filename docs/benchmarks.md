@@ -75,6 +75,9 @@ the range is in brackets. Every run was followed by `npm run verify`.
 | `verify` after each run | 3 / 3 pass: 500 DONE, best scores match, 1 outbox event per DONE | new |
 | Duplicate-run test: duplicate results | **0** (second `commit_result` returns `false`, 1 outbox row, best score unchanged) | new |
 
+Confirmation run on the final image of the branch (`/finish-phase 1`, wiped stack): 215.4
+verdicts/min, p50 76.3 s, p95 126.6 s, 0 errors, same verdicts, `verify` pass.
+
 `bench:db` runs 1000 of each statement one at a time (`npm run bench:db`); "under load" was
 taken during run 1. The two statements add about 1.3 ms per submission.
 
