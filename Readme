@@ -9,7 +9,9 @@ benchmark, and persists the best result per contestant to Postgres.
 
 > **Status:** being rebuilt as a distributed system (see `ARCHITECTURE.md` and
 > `IMPLEMENTATION_PLAN.md`). Phase 0 moved it from Supabase, Upstash, Vercel and PM2 to a
-> single local Docker Compose stack with unchanged judging behaviour. §2–§5 below describe
+> single local Docker Compose stack with unchanged judging behaviour; Phase 1 made results
+> correct under duplicates and retries; Phase 2 made it survive a lost enqueue, a killed
+> worker and a Redis failover with nothing lost. §2–§5 below describe
 > the original hosted deployment and are kept as the project's history.
 
 ---
@@ -17,21 +19,24 @@ benchmark, and persists the best result per contestant to Postgres.
 ## 1. How It Works
 
 ```
-Client → api (Express, :8080) ──① save PENDING──► postgres (submission_log)
-            │                                         ▲   claim / commit_result
-            └──② enqueue { submissionId }──► BullMQ (redis) ──► worker
-                                                                  │  host Docker socket
-                                                                  ▼
-                                                    contest-judge sandbox (per submission)
+Client → api (Express, :8080) ──① save PENDING──► postgres (submission_log) ◄── reconciler
+            │                                         ▲   claim / commit_result      │ re-queues
+            └──② enqueue { submissionId }──► BullMQ (Redis primary ◄────────────────┘ lost work
+                                              + 2 replicas, 3 Sentinels) ──► worker
+                                                                               │  host Docker socket
+                                                                               ▼
+                                                         contest-judge sandbox (per submission)
 ```
 
-Postgres is the source of truth; the queue only carries submission ids.
+Postgres is the source of truth; the queue only carries submission ids and can always be
+rebuilt from Postgres by the reconciler.
 
 1. **Submit** — `POST /api/submit` validates the payload (`Idempotency-Key` header, code
    length, known `problemId`), **saves** the submission to `submission_log` as `PENDING`,
    then enqueues a BullMQ job carrying only `{ submissionId }` (`jobId` = the id) and
    returns `202`. A retry with the same key returns the same `submissionId`. If Redis is
-   down the row is already saved and the API still returns `202`.
+   down or failing over, the row is already saved and the API still returns `202` within
+   `ENQUEUE_TIMEOUT_MS` (2 s); the reconciler enqueues it later.
 2. **Poll** — `GET /api/submission/:id` reads `submission_log`: `PENDING` / `RUNNING` /
    `DONE` / `FAILED`, plus the verdict, score and error.
 3. **Claim** — the worker (`src/worker/worker.ts`, `WORKER_CONCURRENCY` jobs at once) calls
@@ -47,6 +52,12 @@ Postgres is the source of truth; the queue only carries submission ids.
    max-merges the best score into `submissions` (higher score, or equal score with fewer
    instructions), and writes a `submission.judged` event to `event_outbox`, all in one
    transaction. If retries run out, the row ends `FAILED` with verdict `SYSTEM_ERROR`.
+6. **Recover** — every 30 s the reconciler (`src/reconciler/reconciler.ts`, one pass at a
+   time via a Postgres advisory lock) finds `PENDING` rows older than 2 minutes and
+   `RUNNING` rows whose lease expired, and re-queues any whose BullMQ job is missing or
+   finished. After 5 claims it marks the row `FAILED` / `SYSTEM_ERROR` instead, so a
+   submission that crashes workers can't loop forever. Redis runs under Sentinel: if the
+   primary dies, a replica is promoted in about 7 s and every client reconnects to it.
 
 ### Sandbox constraints (per container)
 
@@ -246,15 +257,20 @@ Upstash queue) was the actual fix underlying most of the individual bugs above.
 
 ```
 src/
-  shared/      config.ts (all env settings), db.ts (pg Pool), queue.ts (BullMQ queue + enqueue)
+  shared/      config.ts (all env settings), db.ts (pg Pool), redis.ts (ioredis, Sentinel-aware),
+               queue.ts (BullMQ queue + enqueue)
   api/         server.ts: POST /api/submit, GET /api/submission/:id, GET /healthz
   worker/      worker.ts (claim -> judge -> commit), judge.ts (docker run + scoring),
                driver.py.ts (driver script run inside the sandbox), errors.ts (InfraError, LeaseHeld)
+  reconciler/  reconciler.ts (re-queues lost / stuck submissions)
   problems/    types.ts (ProblemModule contract), index.ts (registry), topKFrequent.ts
 migrations/    numbered SQL files, applied by scripts/migrate.ts
+infra/redis/   redis.conf, sentinel.conf
+scripts/       migrate.ts, verify.ts, bench-db.ts, chaos/ (kill-worker.sh, kill-redis-primary.sh)
 tests/         unit/ and integration/ (vitest)
-docker-compose.yml   postgres, redis, migrate, judge-image, api, worker
-Dockerfile.app       one Node image for api, worker and migrate
+docker-compose.yml   postgres, redis-primary + 2 replicas, 3 sentinels, migrate, judge-image,
+                     api, worker, reconciler
+Dockerfile.app       one Node image for api, worker, reconciler and migrate
 Dockerfile.judge     sandbox image (python:3.10-slim, pinned by digest)
 load_test.py         concurrent load test (up to 1000 submissions)
 ```
@@ -271,7 +287,7 @@ Needs Docker with Compose v2, plus Node 22 for the tests. No cloud accounts or k
 
 ```bash
 npm install
-docker compose up -d --build     # builds the images, migrates, starts api + worker
+docker compose up -d --build     # builds the images, migrates, starts everything
 curl localhost:8080/healthz      # {"ok":true}
 
 npm test                         # unit + integration (integration needs the stack up)
@@ -279,11 +295,15 @@ python load_test.py -n 500 --quiet   # load test
 npm run verify                   # after a load run: nothing lost, best scores and events consistent
 docker compose logs -f worker
 docker compose down              # add -v to delete the database and queue data
+
+# chaos, each while a load test runs, then `npm run verify`
+scripts/chaos/kill-worker.sh         # SIGKILL a worker mid-judge, prints recovery time
+scripts/chaos/kill-redis-primary.sh  # kill the Redis primary, prints failover time
 ```
 
 If ports 5432 or 6379 are taken on your machine (a local Postgres or Redis), set
 `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` and point `DATABASE_URL` at the new port for the
-tests. See `LOCAL_SETUP.md`.
+tests (and `REDIS_URL` for the reconciler test). See `LOCAL_SETUP.md`.
 
 ## 9. API Reference
 
