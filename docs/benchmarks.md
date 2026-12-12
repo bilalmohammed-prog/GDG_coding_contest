@@ -440,6 +440,14 @@ its last saved WAL position (saved every 10 s); the analytics consumer counted t
 duplicates and the leaderboard's `ZADD GT` made them no-ops. `verify` v3 after the run:
 all 4 checks pass (leaderboard vs `submissions`: 519 entries, 0 differences).
 
+**Compared with earlier phases.** Phase 4 adds nothing to the judging path: `commit_result`
+already wrote the outbox row in the same transaction since Phase 1, and Debezium reads it
+from the WAL afterwards. So judging throughput and time to verdict weren't re-measured
+(Phase 3: 282.4 verdicts/min at 2 workers × 10 sandboxes; Phase 0 baseline in its
+section). The new numbers are the event path's: under 1 s from commit to leaderboard at
+p95, and outages of Kafka or Connect cost lag only, never results. The Kafka-stop run showed
+this directly: 126 submissions judged during the 2-minute outage.
+
 Before any load: `snapshot.mode=initial` published the 5903 outbox events already in
 Postgres from Phases 1–3; both consumer groups reached lag 0 and the leaderboard matched
 `submissions` (515 entries) without a rebuild.
