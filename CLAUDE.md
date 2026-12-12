@@ -53,7 +53,7 @@ Ports, container names, credentials and every env var: `LOCAL_SETUP.md`.
 
 ```bash
 docker compose up -d --build                         # whole stack
-docker compose up -d --scale api=3 --scale worker=4  # replicas (Phase 3+)
+WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4  # replicas (Phase 3+; 4 x 2 sandboxes = 8 physical cores, extra workers refuse to start)
 docker compose logs -f worker
 docker compose exec postgres psql -U postgres        # inspect the DB
 npm test                                             # unit + integration tests

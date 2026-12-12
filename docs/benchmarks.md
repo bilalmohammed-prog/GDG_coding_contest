@@ -236,6 +236,20 @@ address for ~25 s. 14 requests timed out connecting to it (then 2 s,
 `proxy_connect_timeout`) and were resent to a live replica; none failed. Fixed after
 these runs: see "Nginx re-resolution" below.
 
+### Final verification, after the late changes (same day, final code `3ec3304` + docs)
+
+The confirmation runs above predate four changes (Nginx variable `proxy_pass`, the
+concurrency guard with `WORKER_CONCURRENCY` 10 → 4, the load-test in-flight cap, the
+bench tooling), so every exit criterion was run again on the final code, at a setting the
+guard allows: 3 APIs, 4 workers × 2 sandboxes = 8 physical cores (all 4 workers start).
+
+| Check | Result |
+|---|---|
+| `npm test` | 132 / 132 pass |
+| 20 submits from one user (`rate-limit-burst.sh`) | **3 × `202`, 17 × `429`**, 1 accepted on each of the 3 replicas |
+| Spread + end-to-end judging, `load_test.py -n 200` | APIs **67 / 67 / 66**; workers **63 / 50 / 47 / 40**; 200/200 verdicts, 0 errors, `verify` pass. 158.4 verdicts/min, p50 / p95 43.4 / 72.8 s (8 sandboxes; not comparable with the 10-per-worker runs). **All 200 verdicts identical** to the same code in the 1-worker baseline run |
+| Backpressure: `QUEUE_MAX_WAITING=50`, 1 worker × 2, 20 submits/s for 20 s | **77 × `202`, 323 × `503`**, 0 errors; waiting count 50 – 58 (max 58) while sending; `verify` pass |
+
 ### Against earlier phases (500 submissions, 1 worker unless stated)
 
 | Run | Throughput (verdicts/min) | p50 / p95 time to verdict | Errors |

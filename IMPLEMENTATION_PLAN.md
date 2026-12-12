@@ -237,6 +237,7 @@ Dockerfile.judge
 - [x] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit. 211 → 282 → 291 verdicts/min; the CPU is the limit from 2 workers. At 4 workers, oversubscribed sandboxes flipped 10 near-limit verdicts (recorded in `docs/benchmarks.md`, `ARCHITECTURE.md` §4.7).
 
 ### Exit criteria
+Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`, Phase 3 "Final verification").
 - Requests are spread over all API replicas, and jobs over all workers (from the load-test summary).
 - The 20-requests-from-one-user test accepts exactly the bucket size across 3 replicas.
 - When the queue is above the threshold, new submits get `429`/`503` instead of growing the backlog.
