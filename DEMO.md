@@ -51,7 +51,8 @@ live. Make them environment variables and use shorter values for the demo:
 | `CONTAINER_TIMEOUT_SECONDS` | 30 | 10 |
 | `LEASE_SECONDS` | 90 | 20 |
 | `RECONCILER_INTERVAL_SECONDS` | 30 | 5 |
-| `RECONCILER_GRACE_SECONDS` | 30 | 5 |
+| `RECONCILER_GRACE_SECONDS` (after lease expiry) | 30 | 5 |
+| `RECONCILER_PENDING_AGE_SECONDS` | 120 | 10 |
 | `WORKER_CONCURRENCY` | 10 | 2 |
 
 The invariant still holds: **lease > container timeout + start-up**, so slow jobs are never re-queued.

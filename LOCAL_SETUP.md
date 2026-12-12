@@ -1,7 +1,7 @@
 # Local setup: ports, names, credentials, commands
 
 Everything needed to run the judge stack on this machine by hand. Current as of
-Phase 0 (task 0.4 done). Update it when a phase adds services or settings.
+Phase 2. Update it when a phase adds services or settings.
 
 ## TL;DR
 
@@ -11,11 +11,11 @@ Phase 0 (task 0.4 done). Update it when a phase adds services or settings.
 export POSTGRES_HOST_PORT=5433 REDIS_HOST_PORT=6380
 
 docker compose up -d --build          # build + start everything
-docker compose ps -a                  # api/postgres/redis/worker "Up"; migrate + judge-image "Exited (0)"
+docker compose ps -a                  # everything "Up"; migrate + judge-image "Exited (0)"
 curl localhost:8080/healthz           # {"ok":true}
 
 npm run test:unit
-DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run test:integration
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge REDIS_URL=redis://localhost:6380 npm run test:integration
 
 # after a load run: correctness checks (exit 1 on failure); DB statement cost
 DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run verify
@@ -40,23 +40,41 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | Service | Image | Host port → container port | Role |
 |---|---|---|---|
 | `postgres` | `postgres:16` | `127.0.0.1:5433` → `5432` (default host port 5432) | Source of truth. `wal_level=logical`, `max_slot_wal_keep_size=2GB` |
-| `redis` | `redis:7` | `127.0.0.1:6380` → `6379` (default host port 6379) | BullMQ queue. AOF `everysec`, `noeviction` |
+| `redis-primary` | `redis:7` | `127.0.0.1:6380` → `6379` (default host port 6379) | BullMQ queue, starts as primary. AOF `everysec`, `noeviction` (`infra/redis/redis.conf`) |
+| `redis-replica-1`, `redis-replica-2` | `redis:7` | none | Start as replicas of `redis-primary`; Sentinel promotes one on failover |
+| `sentinel-1/2/3` | `redis:7` | none (26379 inside) | Sentinel, master name `judge-primary`, quorum 2, 5 s down-after (`infra/redis/sentinel.conf`) |
 | `migrate` | `judge-app` | none | One-shot: applies `migrations/*.sql`, exits 0 |
 | `judge-image` | `contest-judge` | none | Build-only: builds the sandbox image, exits 0 |
 | `api` | `judge-app` | `0.0.0.0:8080` → `3000` | HTTP API |
 | `worker` | `judge-app` | none | Judges submissions in Docker sandboxes |
+| `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap |
 
 Postgres and Redis are bound to `127.0.0.1` only. The API on 8080 listens on all interfaces.
 
-Startup order: postgres + redis healthy → migrate exits 0 → api, worker
-(the worker also waits for `judge-image`).
+Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
+api, worker, reconciler (the worker also waits for `judge-image`).
+
+**Who is primary.** The compose names are only the starting roles. After a failover
+(`scripts/chaos/kill-redis-primary.sh`), ask Sentinel:
+
+```bash
+docker compose exec sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name judge-primary
+```
+
+The host port 6380 always goes to the `redis-primary` container, which after a failover
+is a read-only replica: host-side tests that write to Redis (the reconciler integration
+test) then fail with `READONLY`. Fail back with
+`docker compose exec sentinel-1 redis-cli -p 26379 sentinel failover judge-primary`
+(repeat until `redis-primary` is chosen), or reset with `docker compose down -v`.
+Recreating the stack after a failover starts `redis-primary` as primary again and may drop
+queued jobs; Postgres is the source of truth and the reconciler re-queues them.
 
 ## Credentials and connection strings
 
 | What | From the host | Inside `judge-net` (containers) |
 |---|---|---|
 | Postgres | `postgres://postgres:postgres@localhost:5433/judge` | `postgres://postgres:postgres@postgres:5432/judge` |
-| Redis | `redis://localhost:6380` | `redis://redis:6379` |
+| Redis | `redis://localhost:6380` (`redis-primary` only) | via Sentinel: `REDIS_SENTINELS=sentinel-1:26379,sentinel-2:26379,sentinel-3:26379` |
 | API | `http://localhost:8080` | `http://api:3000` |
 
 Postgres: user `postgres`, password `postgres`, database `judge`. Local-only, not secrets.
@@ -64,7 +82,7 @@ Postgres: user `postgres`, password `postgres`, database `judge`. Local-only, no
 ```bash
 docker compose exec postgres psql -U postgres -d judge   # psql inside the container (no port needed)
 psql postgres://postgres:postgres@localhost:5433/judge   # psql from the host
-docker compose exec redis redis-cli                      # redis-cli
+docker compose exec redis-primary redis-cli              # redis-cli (check it is still primary)
 ```
 
 ## API
@@ -90,7 +108,17 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `PORT` | `3000` | `3000` (api) | API listen port inside the container |
 | `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/judge` | `…@postgres:5432/judge` | Postgres |
 | `DB_POOL_MAX` | `10` | | `pg.Pool` size |
-| `REDIS_URL` | `redis://localhost:6379` | `redis://redis:6379` | Redis |
+| `REDIS_URL` | `redis://localhost:6379` | | Direct Redis connection, used only when `REDIS_SENTINELS` is empty (host-side dev and tests) |
+| `REDIS_SENTINELS` | empty | `sentinel-1:26379,sentinel-2:26379,sentinel-3:26379` | Sentinel mode: ask these for the current primary |
+| `REDIS_SENTINEL_NAME` | `judge-primary` | `judge-primary` | Sentinel master name |
+| `ENQUEUE_TIMEOUT_MS` | `2000` | | Longest the API waits for an enqueue; after that it answers `202` anyway (the reconciler re-queues) |
+| `FAULT_SKIP_ENQUEUE` | `0` | `${FAULT_SKIP_ENQUEUE:-0}` (api) | **Dev/test only.** Fraction (0–1) of submits whose enqueue the API skips, to exercise the reconciler |
+| `RECONCILER_INTERVAL_SECONDS` | `30` | `${…:-30}` | Time between reconciler passes |
+| `RECONCILER_PENDING_AGE_SECONDS` | `120` | `${…:-120}` | A `PENDING` row unchanged this long is checked against BullMQ |
+| `RECONCILER_GRACE_SECONDS` | `30` | `${…:-30}` | A `RUNNING` row is checked once its lease expired this long ago |
+| `RECONCILER_MAX_ATTEMPTS` | `5` | `${…:-5}` | Claims after which a stale row is marked `FAILED` / `SYSTEM_ERROR` |
+| `RECONCILER_BATCH_SIZE` | `500` | | Most stale rows handled per pass |
+| `RECONCILER_LOCK_KEY` | `4242001` | | Advisory lock key: one pass at a time across replicas |
 | `QUEUE_NAME` | `code-submissions` | | BullMQ queue name |
 | `MAX_CODE_LENGTH` | `50000` | | API rejects longer code with `413` |
 | `JOB_ATTEMPTS` | `5` | | BullMQ attempts per job (infrastructure errors only; verdicts aren't retried) |
@@ -119,14 +147,16 @@ Host-side tools:
 | Variable | Default | Used by |
 |---|---|---|
 | `JUDGE_URL` | `http://localhost:8080` | integration test, `load_test.py` (or `--url`) |
-| `DATABASE_URL` | see above, **set to `…@localhost:5433/judge`** | integration test, `npm run migrate` |
+| `DATABASE_URL` | see above, **set to `…@localhost:5433/judge`** | integration test, `npm run migrate`, `verify`, chaos scripts use `docker compose exec` instead |
+| `REDIS_URL` | `redis://localhost:6379`, **set to `redis://localhost:6380`** | reconciler integration test (uses a throwaway queue) |
+| `CHAOS_TIMEOUT_SECONDS` | 600 / 60 | chaos scripts: how long to wait for recovery / failover |
 
 Note: without `DATABASE_URL`, the integration test connects to port 5432, which is
 this machine's native Postgres, not the stack's.
 
 ## Volumes, mounts, images
 
-- Named volumes: `judge_pgdata` (Postgres data), `judge_redisdata` (Redis AOF). `docker compose down -v` deletes both.
+- Named volumes: `judge_pgdata` (Postgres data), `judge_redis-primary-data`, `judge_redis-replica-1-data`, `judge_redis-replica-2-data` (Redis AOF). Sentinels keep their rewritten config in an anonymous `/data` volume. `docker compose down -v` deletes all of them.
 - Worker mounts:
   - `/var/run/docker.sock`: starts sandbox containers on the host's Docker daemon. The worker runs as `root` to use it.
   - `/tmp/judge-jobs:/tmp/judge-jobs`: same path on both sides, because the host daemon resolves the sandbox's `-v` paths on the host. Created as root on first start. Each job's folder is deleted afterwards.
@@ -134,7 +164,7 @@ this machine's native Postgres, not the stack's.
 
 ## Running outside Docker (dev)
 
-The stack's Postgres and Redis must be up (`docker compose up -d postgres redis`), then:
+The stack's Postgres and Redis must be up (`docker compose up -d postgres redis-primary`), then:
 
 ```bash
 export DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge REDIS_URL=redis://localhost:6380
@@ -152,5 +182,11 @@ user can't write there. Give it its own folder: `JOB_DIR=/tmp/judge-jobs-dev npm
 docker compose logs -f worker                  # follow worker logs
 docker compose up -d --build worker api        # rebuild after code changes (keep the export!)
 python load_test.py --url http://localhost:8080
+docker compose logs -f reconciler sentinel-1     # recovery and failover events
+
+# Chaos (Phase 2), each while a load test runs; then `npm run verify`
+scripts/chaos/kill-worker.sh [replica=1] [restart_after=5]   # prints recovery time
+scripts/chaos/kill-redis-primary.sh [restart_after=15]       # prints failover time
+FAULT_SKIP_ENQUEUE=0.1 docker compose up -d api              # 10% lost enqueues (set back to 0 after!)
 npm run typecheck
 ```

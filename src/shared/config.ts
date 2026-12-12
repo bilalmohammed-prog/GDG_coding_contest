@@ -18,12 +18,40 @@ function int(env: Env, name: string, fallback: number): number {
   return value;
 }
 
+function fraction(env: Env, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`Config: ${name} must be a number from 0 to 1, got "${raw}"`);
+  }
+  return value;
+}
+
+// "host:port,host:port" -> [{ host, port }]. Empty -> [] (connect to REDIS_URL directly).
+function hostList(env: Env, name: string): { host: string; port: number }[] {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return [];
+  return raw.split(',').map((entry) => {
+    const [host, portText] = entry.trim().split(':');
+    const port = Number(portText);
+    if (!host || !Number.isInteger(port) || port <= 0) {
+      throw new Error(`Config: ${name} must be "host:port[,host:port…]", got "${raw}"`);
+    }
+    return { host, port };
+  });
+}
+
 export function loadConfig(env: Env = process.env) {
   return {
     port: int(env, 'PORT', 3000),
     databaseUrl: str(env, 'DATABASE_URL', 'postgres://postgres:postgres@localhost:5432/judge'),
     dbPoolMax: int(env, 'DB_POOL_MAX', 10),
+    // Direct Redis connection, used when REDIS_SENTINELS is empty (host-side dev and tests).
     redisUrl: str(env, 'REDIS_URL', 'redis://localhost:6379'),
+    // Sentinel mode (ARCHITECTURE.md §3.5): ask these Sentinels for the current primary.
+    redisSentinels: hostList(env, 'REDIS_SENTINELS'),
+    redisSentinelName: str(env, 'REDIS_SENTINEL_NAME', 'judge-primary'),
     queueName: str(env, 'QUEUE_NAME', 'code-submissions'),
 
     // API guards (ARCHITECTURE.md §3.2).
@@ -31,6 +59,12 @@ export function loadConfig(env: Env = process.env) {
     // BullMQ retry policy for infrastructure errors (verdicts are never retried).
     jobAttempts: int(env, 'JOB_ATTEMPTS', 5),
     jobBackoffMs: int(env, 'JOB_BACKOFF_MS', 5_000),
+    // The API waits at most this long for the enqueue. If Redis is down or failing
+    // over, the row is already saved: answer 202 and let the reconciler enqueue it.
+    enqueueTimeoutMs: int(env, 'ENQUEUE_TIMEOUT_MS', 2_000),
+    // DEV/TEST ONLY: fraction of submits whose enqueue the API skips on purpose, to
+    // prove the reconciler recovers them. Must be 0 in production.
+    faultSkipEnqueue: fraction(env, 'FAULT_SKIP_ENQUEUE', 0),
 
     workerConcurrency: int(env, 'WORKER_CONCURRENCY', 10),
     // Claim lease. Must exceed the worst-case judge time (container timeout +
@@ -57,6 +91,20 @@ export function loadConfig(env: Env = process.env) {
     // performance core per sandbox on a hybrid laptop, for reproducible verdicts near
     // the limit. Empty in production: nodes are assumed identical.
     sandboxCpuset: str(env, 'SANDBOX_CPUSET', ''),
+
+    // Reconciler (ARCHITECTURE.md §3.9): how often it runs, when a row counts as stale,
+    // and when it gives up on a submission.
+    reconcilerIntervalSeconds: int(env, 'RECONCILER_INTERVAL_SECONDS', 30),
+    // A PENDING row this old is checked against BullMQ (job missing -> re-add).
+    reconcilerPendingAgeSeconds: int(env, 'RECONCILER_PENDING_AGE_SECONDS', 120),
+    // A RUNNING row is checked once its lease expired this long ago.
+    reconcilerGraceSeconds: int(env, 'RECONCILER_GRACE_SECONDS', 30),
+    // Claims (attempts) after which a stale row is marked FAILED / SYSTEM_ERROR
+    // instead of re-queued: stops a poison submission looping forever.
+    reconcilerMaxAttempts: int(env, 'RECONCILER_MAX_ATTEMPTS', 5),
+    reconcilerBatchSize: int(env, 'RECONCILER_BATCH_SIZE', 500),
+    // pg_try_advisory_lock key: one reconciler pass at a time across all replicas.
+    reconcilerLockKey: int(env, 'RECONCILER_LOCK_KEY', 4_242_001),
 
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),

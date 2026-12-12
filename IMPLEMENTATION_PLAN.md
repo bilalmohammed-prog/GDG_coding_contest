@@ -179,20 +179,22 @@ Dockerfile.judge
 ### Tasks
 
 **2.1 Reconciler** (§3.9)
-- [ ] `src/reconciler/reconciler.ts`, its own compose service:
-  - a **dedicated** `pg.Client` (not the pool) holding `pg_try_advisory_lock`
-  - query stale `PENDING` rows and expired `RUNNING` rows
-  - apply the decision table: attempts cap → `FAILED`/`SYSTEM_ERROR`; job waiting/active → skip; job completed/failed → `remove()` then re-add; job missing → add
-- [ ] Interval, grace period and attempts cap come from config.
+- [x] `src/reconciler/reconciler.ts`, its own compose service:
+  - a **dedicated** `pg.Client` (not the pool) holding `pg_try_advisory_lock` (per pass, released at the end)
+  - query stale `PENDING` rows and expired `RUNNING` rows (`0005_reconciler.sql`: `find_stale_submissions`)
+  - apply the decision table: attempts cap → `FAILED`/`SYSTEM_ERROR` (`fail_stale_submission`, only if still stale); job waiting/active → skip; job completed/failed → `remove()` then re-add; job missing → add
+- [x] Interval, `PENDING` age, lease grace period and attempts cap come from config.
+- [x] API enqueue bounded by `ENQUEUE_TIMEOUT_MS` on a fail-fast Redis connection, so a Redis outage still answers `202` instead of hanging (§4.1). Found while planning this phase.
+- [x] Tests: `tests/unit/reconciler.test.ts` (decision table), `tests/integration/reconciler.test.ts` (every row of the table against real Postgres + Redis, conditional give-up, lock exclusion).
 
 **2.2 Redis Sentinel** (§3.5)
-- [ ] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.
-- [ ] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `maxRetriesPerRequest: null`), used by the BullMQ queue and workers.
+- [x] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.
+- [x] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `failoverDetector`), used by the BullMQ queue and workers. `maxRetriesPerRequest: null` for workers (blocking commands), `1` for producers (API, reconciler) so an outage fails fast.
 
 **2.3 Fault injection and first chaos tests**
-- [ ] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.
-- [ ] `scripts/chaos/kill-worker.sh`, `scripts/chaos/kill-redis-primary.sh`.
-- [ ] `scripts/verify.ts` v2: adds an "attempts > 1" count, i.e. duplicates that were absorbed.
+- [x] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.
+- [x] `scripts/chaos/kill-worker.sh`, `scripts/chaos/kill-redis-primary.sh` (both print the measured recovery / failover time).
+- [x] `scripts/verify.ts` v2: adds an "attempts > 1" count, i.e. duplicates that were absorbed.
 
 ### Exit criteria
 - With `FAULT_SKIP_ENQUEUE` on, every submission still reaches `DONE`.
@@ -302,6 +304,8 @@ Dockerfile.judge
 - [ ] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
 - [ ] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
 - [ ] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
+
+- [ ] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.)
 
 ### Exit criteria
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.

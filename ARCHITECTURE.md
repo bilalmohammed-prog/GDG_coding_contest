@@ -232,7 +232,7 @@ PENDING ──claim──► RUNNING ──commit──► DONE
 
 **Job options:** `jobId: submissionId`, `attempts: 5`, `backoff: { type: 'exponential', delay: 5000 }`, worker `maxStalledCount: 2`.
 
-**Why Sentinel:** Removes Redis as a single point of failure. ioredis supports Sentinel natively. Replication is asynchronous, so a failover can drop the last few writes; the reconciler (§3.9) covers that.
+**Why Sentinel:** Removes Redis as a single point of failure. ioredis supports Sentinel natively: clients are given the Sentinels, never a Redis host, ask them for the current primary, and reconnect on `+switch-master`. Nodes and Sentinels announce compose service names rather than IPs, so a restarted container is still recognised. Replication is asynchronous, so a failover can drop the last few writes; the reconciler (§3.9) covers that.
 
 **Required Redis config:**
 - `appendonly yes`, `appendfsync everysec`: jobs survive restarts, with at most about 1 s of loss.
@@ -421,19 +421,18 @@ The database password comes from Kafka Connect's secrets config, not this file. 
 ---
 
 ### 3.9 Reconciler
-**What:** A periodic job (every ~30 s) that finds work that fell through the cracks:
+**What:** A periodic job (every ~30 s, `RECONCILER_INTERVAL_SECONDS`) that finds work that fell through the cracks: `PENDING` rows unchanged for 2 minutes (`RECONCILER_PENDING_AGE_SECONDS`) and `RUNNING` rows whose lease expired more than 30 s ago (`RECONCILER_GRACE_SECONDS`). "Stale" is defined once, in the SQL function `submission_is_stale`, and used both to find rows (`find_stale_submissions`) and to give up on them (`fail_stale_submission`):
 
 ```sql
-select id, attempts from submission_log
- where (status = 'PENDING' and updated_at < now() - interval '2 minutes')
-    or (status = 'RUNNING' and lease_until < now() - interval '30 seconds');
+(status = 'PENDING' and updated_at  < now() - make_interval(secs => p_pending_age_seconds))
+or (status = 'RUNNING' and lease_until < now() - make_interval(secs => p_grace_seconds))
 ```
 
 For each row:
 
 | Condition | Action |
 |---|---|
-| `attempts >= 5` | Mark `FAILED` with verdict `SYSTEM_ERROR` (`error = 'gave up after 5 attempts'`) and alert. This stops a submission that crashes workers ("poison pill") from looping forever. |
+| `attempts >= 5` (`RECONCILER_MAX_ATTEMPTS`) | `fail_stale_submission`: mark `FAILED` with verdict `SYSTEM_ERROR` (`error = 'gave up after 5 attempts'`) **only if the row is still stale**, so a worker that claimed it after the scan keeps it. Remove a still-queued job so no worker claims the `FAILED` row again. Alert. This stops a submission that crashes workers ("poison pill") from looping forever. |
 | BullMQ job exists and is `waiting`, `delayed` or `active` | Do nothing. It's already queued (e.g. a large backlog) or running. |
 | BullMQ job exists but is `completed` or `failed` | `job.remove()`, then add again with the same `jobId`. Otherwise the old job's id silently blocks the re-add. |
 | No BullMQ job | Add it with `jobId = submission id`. |
@@ -446,7 +445,7 @@ For each row:
 
 **Why it doesn't cause duplicate runs:** A slow job is not "stuck". Its lease (90 s) is longer than any judge run, the reconciler waits a further 30 s grace period, and it skips any job that's still active in BullMQ. Duplicates can still happen in rare cases (§4.3), but the claim and the conditional commit make them harmless.
 
-**Running a single instance:** The reconciler takes a Postgres advisory lock (`pg_try_advisory_lock`), so only one copy runs at a time even when it's deployed on every node.
+**Running a single instance:** Each pass takes a Postgres advisory lock (`pg_try_advisory_lock`) on a dedicated connection and releases it at the end, so only one pass runs at a time even when the reconciler is deployed on every node, and any copy can run the next pass. If the lock connection dies mid-pass, a second pass may overlap with it; that is harmless, because `jobId` dedup and the conditional SQL functions make every action idempotent.
 
 ---
 
@@ -487,7 +486,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Client times out and retries a submit the server already accepted | Second identical request | `unique (user_id, idempotency_key)`: the insert is a no-op and returns the original `submissionId` | One submission, not two |
 | API crashes before saving to Postgres | Client gets an error | Client retries with the same idempotency key | Accepted on retry |
 | API crashes after saving (②) but before enqueueing (③) | Row is `PENDING`, no job exists | Reconciler finds the stale `PENDING` row and enqueues it | Judged, a couple of minutes late |
-| Redis (queue) down at submit | Enqueue fails | Row is already saved, so the API still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
+| Redis (queue) down at submit | Enqueue fails or hangs | The API's queue connection fails a command after one retry, and the API waits at most `ENQUEUE_TIMEOUT_MS` (2 s) for the enqueue. The row is already saved, so it still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
 | Postgres down at submit | Can't save the row | API returns `503`; client retries with the same idempotency key | Nothing accepted that could be lost |
 | Rate-limiter Redis down | Can't read buckets | Per-user limits fail open; the global backpressure limit fails closed | Contest keeps running; workers stay protected |
 | One user spams | Their token bucket is empty | `429` + `Retry-After` | Other contestants unaffected |

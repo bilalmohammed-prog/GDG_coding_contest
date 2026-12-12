@@ -4,10 +4,30 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
-import { enqueueSubmission } from '../shared/queue.js';
+import { createSubmissionQueue, enqueueSubmission } from '../shared/queue.js';
+import { describeRedis } from '../shared/redis.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 
 export const app = express();
+const queue = createSubmissionQueue();
+
+if (config.faultSkipEnqueue > 0) {
+  console.warn(`[api] FAULT INJECTION ON: skipping ${config.faultSkipEnqueue * 100}% of enqueues (FAULT_SKIP_ENQUEUE). Dev/test only.`);
+}
+
+// Resolves when the job is added; rejects after ENQUEUE_TIMEOUT_MS. On a timeout the
+// add may still land later, which is harmless (jobId dedup).
+async function enqueueWithTimeout(submissionId: string): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`enqueue timed out after ${config.enqueueTimeoutMs} ms`)), config.enqueueTimeoutMs);
+  });
+  try {
+    await Promise.race([enqueueSubmission(queue, submissionId), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 app.use(express.json({ limit: '64kb' }));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -70,11 +90,14 @@ app.post('/api/submit', async (req, res) => {
   }
 
   // 2. Enqueue. Only PENDING rows need a job; a retry of a request whose first
-  // enqueue failed re-adds it here (safe: jobId dedup). If Redis is down the row
-  // is already saved, so still accept: the reconciler (Phase 2) enqueues it later.
-  if (status === 'PENDING') {
+  // enqueue failed re-adds it here (safe: jobId dedup). If Redis is down, slow or
+  // failing over, the row is already saved, so still accept: the reconciler
+  // enqueues it later (ARCHITECTURE.md §3.9).
+  if (status === 'PENDING' && config.faultSkipEnqueue > 0 && Math.random() < config.faultSkipEnqueue) {
+    console.warn(`[api] FAULT_SKIP_ENQUEUE: not enqueueing ${submissionId}`);
+  } else if (status === 'PENDING') {
     try {
-      await enqueueSubmission(submissionId);
+      await enqueueWithTimeout(submissionId);
     } catch (err) {
       console.error(`[api] enqueue failed for ${submissionId} (row saved):`, (err as Error).message);
     }
@@ -119,12 +142,13 @@ app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Re
 });
 
 const server = app.listen(config.port, () => {
-  console.log(`[api] listening on http://localhost:${config.port}`);
+  console.log(`[api] listening on http://localhost:${config.port}, redis: ${describeRedis()}`);
 });
 
 async function shutdown(signal: string) {
   console.log(`[api] ${signal} received, closing`);
   server.close();
+  await queue.close();
   await db.end();
   process.exit(0);
 }

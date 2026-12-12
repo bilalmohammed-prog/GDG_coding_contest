@@ -12,8 +12,8 @@ import type { Job } from 'bullmq';
 import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
-import { redisConnection } from '../shared/queue.js';
 import type { SubmissionJob } from '../shared/queue.js';
+import { createRedis, describeRedis } from '../shared/redis.js';
 import { InfraError, LeaseHeld } from './errors.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
@@ -157,7 +157,7 @@ export const worker = new Worker<SubmissionJob, ProcessResult>(
   config.queueName,
   processJob,
   {
-    connection: redisConnection,
+    connection: createRedis('blocking'),
     concurrency: config.workerConcurrency,
     // A job whose worker keeps dying is failed after 2 stalls (poison submission).
     maxStalledCount: 2,
@@ -176,12 +176,16 @@ worker.on('failed', (job, err) => {
     const { rows } = await db.query<{ ok: boolean }>('SELECT mark_failed($1, $2, $3) AS ok', [id, 'SYSTEM_ERROR', reason]);
     console.error(`[worker] ${id} FAILED after ${job.attemptsMade} attempts (marked=${rows[0]?.ok}): ${reason}`);
   })().catch((markErr: Error) => {
-    // Row stays RUNNING/PENDING; the reconciler (Phase 2) recovers it.
+    // Row stays RUNNING/PENDING; the reconciler's attempts cap marks it FAILED.
     console.error(`[worker] could not mark ${job.data.submissionId} FAILED: ${markErr.message}`);
   });
 });
 
-worker.on('ready', () => console.log(`[worker] ${WORKER_ID} ready, concurrency=${config.workerConcurrency}, lease=${config.leaseSeconds}s`));
+// BullMQ's own (duplicated) connections report through this event; without a listener
+// every reconnect during a Redis failover prints a full stack trace.
+worker.on('error', (err) => console.error(`[worker] queue connection: ${err.message}`));
+
+worker.on('ready', () => console.log(`[worker] ${WORKER_ID} ready, concurrency=${config.workerConcurrency}, lease=${config.leaseSeconds}s, redis: ${describeRedis()}`));
 
 // Graceful shutdown: close() waits for running jobs (and their containers) to finish.
 async function shutdown(signal: string) {

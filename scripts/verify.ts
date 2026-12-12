@@ -6,6 +6,10 @@
 //      exists without a DONE row behind it.
 //   3. Every DONE row has exactly one event_outbox row; no other row has any.
 //
+// Also reported, not checked (v2): rows claimed more than once (attempts > 1). Each
+// is a retry, a lease takeover or a duplicate run that the claim / conditional commit
+// absorbed; after a chaos run it shows the recovery paths were actually exercised.
+//
 // Usage: npm run verify [-- --since <ISO timestamp>]   (exit code 1 on any failure)
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -28,6 +32,16 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string): 
       [sinceTs],
     );
     console.log(`[verify] rows: ${counts.rows.map((r) => `${r.status}=${r.n}`).join(' ') || 'none'}`);
+
+    const retried = await client.query<{ n: number; max: number | null; by_status: string | null }>(
+      `SELECT count(*)::int AS n, max(attempts) AS max,
+              string_agg(DISTINCT status, ',') AS by_status
+         FROM submission_log WHERE created_at >= $1 AND attempts > 1`,
+      [sinceTs],
+    );
+    const r = retried.rows[0]!;
+    console.log(`[verify] claimed more than once (absorbed retries/duplicates): ${r.n}` +
+      (r.n ? `, max attempts ${r.max}, now ${r.by_status}` : ''));
 
     const stuck = await client.query<{ id: string; status: string; attempts: number }>(
       `SELECT id, status, attempts FROM submission_log
