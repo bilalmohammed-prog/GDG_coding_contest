@@ -1,14 +1,27 @@
+"""Load test for the judge.
+
+Usage:
+    python load_test.py [--url http://localhost:8080] [-n 500] [--quiet]
+
+The base URL can also come from the JUDGE_URL env var. Prints queueing
+metrics, the verdict summary, and time-to-verdict percentiles (submit sent ->
+first poll that sees a terminal result; resolution is POLL_INTERVAL).
+"""
+import argparse
 import asyncio
 import json
+import math
+import os
+import statistics
 import time
 import httpx
 
-# API_URL = "https://gdg-coding-contest-6dnm.vercel.app/api/submit"
-# STATUS_URL = "https://gdg-coding-contest-6dnm.vercel.app/api/submission"
-API_URL = "http://localhost:3000/api/submit"
-STATUS_URL = "http://localhost:3000/api/submission"
+BASE_URL = os.environ.get("JUDGE_URL", "http://localhost:8080")
+API_URL = f"{BASE_URL}/api/submit"
+STATUS_URL = f"{BASE_URL}/api/submission"
 PROBLEM_ID = "top-k-frequent"
 TOTAL_SUBMISSIONS = 500
+QUIET = False
 POLL_INTERVAL = 1.0
 # Worker concurrency is 5 (src/worker.ts). 100 jobs => 20 waves.
 # Each job can take up to CONTAINER_TIMEOUT_SECONDS (30s) plus overhead.
@@ -10726,6 +10739,7 @@ assert len(SOLUTIONS) == 1000, (
 # ============================================================
 
 async def send_submission(client, index, code):
+    sent_at = time.time()
     payload = {
         "language": "python",
         "code": code,
@@ -10750,7 +10764,7 @@ async def send_submission(client, index, code):
             f"Queued -> {submission_id}"
         )
 
-        return submission_id, time.time()
+        return submission_id, sent_at
 
     except Exception as e:
         print(
@@ -10758,7 +10772,7 @@ async def send_submission(client, index, code):
             f"Failed to queue -> {e}"
         )
 
-        return None, time.time()
+        return None, sent_at
 
 
 def _result_payload(data):
@@ -10808,17 +10822,19 @@ async def poll_submission(client, index, submission_id, queued_at):
                 "error": last_error,
             }
             history.append(entry)
-            print(
-                f"[poll] id={submission_id} elapsed={elapsed:.1f}s "
-                f"http=ERR {last_error}"
-            )
+            if not QUIET:
+                print(
+                    f"[poll] id={submission_id} elapsed={elapsed:.1f}s "
+                    f"http=ERR {last_error}"
+                )
             await asyncio.sleep(POLL_INTERVAL)
             continue
 
-        print(
-            f"[poll] id={submission_id} elapsed={elapsed:.1f}s "
-            f"http={status_code} body={raw_text}"
-        )
+        if not QUIET:
+            print(
+                f"[poll] id={submission_id} elapsed={elapsed:.1f}s "
+                f"http={status_code} body={raw_text}"
+            )
         history.append({
             "elapsed_s": round(elapsed, 3),
             "http_status": status_code,
@@ -10859,6 +10875,8 @@ async def poll_submission(client, index, submission_id, queued_at):
                 "score": result.get("score"),
                 "error": result.get("error") or data.get("failedReason"),
                 "poll_history": history,
+                "latency_s": time.time() - queued_at,
+                "verdict_at": time.time(),
             }
 
         await asyncio.sleep(POLL_INTERVAL)
@@ -10883,6 +10901,30 @@ async def poll_submission(client, index, submission_id, queued_at):
 # ============================================================
 # Main load test
 # ============================================================
+
+def percentile(values, p):
+    """Nearest-rank percentile; values must be non-empty."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(p / 100 * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def parse_args():
+    global BASE_URL, API_URL, STATUS_URL, TOTAL_SUBMISSIONS, POLL_TIMEOUT, QUIET
+    parser = argparse.ArgumentParser(description="Judge load test")
+    parser.add_argument("--url", default=BASE_URL, help="API base URL (default: $JUDGE_URL or http://localhost:8080)")
+    parser.add_argument("-n", type=int, default=TOTAL_SUBMISSIONS, help="number of submissions (max 1000)")
+    parser.add_argument("--quiet", action="store_true", help="don't print every poll")
+    args = parser.parse_args()
+    if not 1 <= args.n <= len(SOLUTIONS):
+        parser.error(f"-n must be between 1 and {len(SOLUTIONS)}")
+    BASE_URL = args.url.rstrip("/")
+    API_URL = f"{BASE_URL}/api/submit"
+    STATUS_URL = f"{BASE_URL}/api/submission"
+    TOTAL_SUBMISSIONS = args.n
+    POLL_TIMEOUT = (TOTAL_SUBMISSIONS / WORKER_CONCURRENCY) * MAX_JOB_SECONDS + 60.0
+    QUIET = args.quiet
+
 
 async def main():
 
@@ -10953,6 +10995,24 @@ async def main():
     for key, count in sorted(status_counts.items(), key=lambda x: -x[1]):
         print(f"{key:25s} : {count}")
 
+    # Time to verdict: only submissions that reached a terminal state.
+    finished = [r for r in results if "latency_s" in r]
+    errors = TOTAL_SUBMISSIONS - sum(1 for r in finished if r["state"] == "completed")
+    print("\n" + "-" * 90)
+    print("⏱  TIME TO VERDICT (submit sent -> verdict seen)")
+    print("-" * 90)
+    if finished:
+        latencies = [r["latency_s"] for r in finished]
+        span = max(r["verdict_at"] for r in finished) - start_time
+        print(f"Verdicts             : {len(finished)}/{TOTAL_SUBMISSIONS}")
+        print(f"p50                  : {percentile(latencies, 50):.2f}s")
+        print(f"p95                  : {percentile(latencies, 95):.2f}s")
+        print(f"max                  : {max(latencies):.2f}s")
+        print(f"mean                 : {statistics.mean(latencies):.2f}s")
+        print(f"Wall time            : {span:.2f}s")
+        print(f"Throughput           : {len(finished) / span * 60:.1f} verdicts/min")
+    print(f"Errors               : {errors} (queue failures, timeouts, failed jobs)")
+
     print("\n" + "-" * 90)
     print(f"{'Idx':>4} {'Submission ID':24} {'Status':18} {'Score':>7} {'Error'}")
     print("-" * 90)
@@ -10989,4 +11049,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    parse_args()
     asyncio.run(main())

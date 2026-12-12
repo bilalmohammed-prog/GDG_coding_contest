@@ -9,8 +9,8 @@
     "typeRoots": ["./node_modules/@types"],
     "skipLibCheck": true,
     // File Layout
-    // "rootDir": "./src",
-    // "outDir": "./dist",
+    "rootDir": ".",
+    "outDir": "./dist",
 
     // Environment Settings
     // See also https://aka.ms/tsconfig/module
@@ -48,5 +48,6 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "moduleDetection": "force",
-  }
+  },
+  "include": ["src", "scripts", "tests", "vitest.config.ts"]
 }

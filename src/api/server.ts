@@ -1,9 +1,7 @@
-// src/index.ts
-import 'dotenv/config';
 import express from 'express';
-import { submissionQueue } from './queue.js';
-import { supabase } from './supabase.js';
-import { PROBLEM_REGISTRY } from './problems/index.js';
+import { config } from '../shared/config.js';
+import { submissionQueue } from '../shared/queue.js';
+import { PROBLEM_REGISTRY } from '../problems/index.js';
 
 const app = express();
 app.use(express.json());
@@ -61,9 +59,13 @@ app.get('/api/submission/:id', async (req, res) => {
   });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`🚀 API Server running on http://localhost:${PORT}`);
+// Liveness probe for the compose healthcheck.
+app.get('/healthz', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.listen(config.port, () => {
+  console.log(`🚀 API Server running on http://localhost:${config.port}`);
 });
 
 

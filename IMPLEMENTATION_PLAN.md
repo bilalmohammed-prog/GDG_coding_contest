@@ -72,9 +72,9 @@ Dockerfile.judge
 ### Tasks
 
 **0.1 Start clean**
-- [ ] Commit or stash the current uncommitted changes (`load_test.py`, `package.json`, `src/worker.ts`).
-- [ ] Create branch `phase-0-foundations`.
-- [ ] Add `tmp/` to `.gitignore`. The worker writes job files there, and it isn't ignored today.
+- [x] Commit or stash the current uncommitted changes (`load_test.py`, `package.json`, `src/worker.ts`).
+- [x] Create branch `phase-0-foundations`.
+- [x] Add `tmp/` to `.gitignore`. The worker writes job files there, and it isn't ignored today.
 
 **0.2 Compose with the data stores**
 - [ ] `docker-compose.yml` with `name: judge` and one network `judge-net`.
@@ -82,25 +82,25 @@ Dockerfile.judge
 - [ ] `redis:7` service (single node for now): `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction`, named volume.
 
 **0.3 Replace Supabase with `pg`**
-- [ ] Add `pg` and `@types/pg`, plus a migration tool (`node-pg-migrate`, or plain SQL run by a small script).
-- [ ] `migrations/0001_submissions.sql`: today's `submissions` table, from `src/database.types.ts`, with `unique (user_id, problem_id)`.
-- [ ] `src/shared/db.ts`: a `pg.Pool` built from `DATABASE_URL`.
-- [ ] Port the worker's existing read-then-upsert block to `pg`, **keeping its current logic** (the race is fixed in Phase 1, not here).
-- [ ] Delete `src/supabase.ts` and `src/database.types.ts`.
+- [x] Add `pg` and `@types/pg`, plus a migration tool (`node-pg-migrate`, or plain SQL run by a small script).
+- [x] `migrations/0001_submissions.sql`: today's `submissions` table, from `src/database.types.ts`, with `unique (user_id, problem_id)`.
+- [x] `src/shared/db.ts`: a `pg.Pool` built from `DATABASE_URL`.
+- [x] Port the worker's existing read-then-upsert block to `pg`, **keeping its current logic** (the race is fixed in Phase 1, not here).
+- [x] Delete `src/supabase.ts` and `src/database.types.ts`.
 
 **0.4 Containerise the services**
-- [ ] `src/shared/config.ts`: every setting from env with defaults (`DATABASE_URL`, `REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). Replaces scattered constants and `dotenv` in each file.
+- [x] `src/shared/config.ts`: every setting from env with defaults (`DATABASE_URL`, `REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). Replaces scattered constants and `dotenv` in each file.
 - [ ] `Dockerfile.app`: one Node image for every service, each started with a different command.
 - [ ] `api` and `worker` services in compose. The worker mounts `/var/run/docker.sock` and a job directory **at the same absolute path on host and container** (`/tmp/judge-jobs:/tmp/judge-jobs`). The worker writes job files to `JOB_DIR` instead of `../tmp`. See `DEMO.md` §A.4 for why.
 - [ ] `Dockerfile.judge`: remove `linux-perf` (unused since instruction counting moved to `sys.settrace`), and pin `python:3.10-slim` by digest.
 
 **0.5 Remove the cloud setup**
-- [ ] Delete `vercel.json`, `patches/vercel_deployment.patch`, `start.sh`, and the `supabase/` folder.
-- [ ] `package.json`:
+- [x] Delete `vercel.json`, `patches/vercel_deployment.patch`, `start.sh`, and the `supabase/` folder.
+- [x] `package.json`:
   - remove `@supabase/supabase-js`, `pm2` and `supabase`
   - move `typescript`, `@types/express` and `@types/node` back to `devDependencies` (they were moved for the Vercel build)
   - replace the `start` script with `docker compose up`
-- [ ] Point `load_test.py` at `http://localhost:8080` (or the API port), with the URL from an env var or flag.
+- [x] Point `load_test.py` at `http://localhost:8080` (or the API port), with the URL from an env var or flag.
 
 **0.6 Tests and baseline**
 - [ ] Test runner (`vitest`):
