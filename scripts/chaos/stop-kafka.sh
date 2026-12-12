@@ -40,6 +40,11 @@ for _ in $(seq 120); do
 done
 log "connector=$(connector_state) $(since "$t_start")s after Kafka started"
 npx tsx scripts/events-check.ts --since "$started" --wait 600
+# events-check covers the analytics group; the leaderboard group must also be drained.
+for _ in $(seq 300); do
+  [ "$(group_lag leaderboard)" = "0" ] && [ "$(group_lag analytics)" = "0" ] && break
+  sleep 0.5
+done
 log "CAUGHT UP $(since "$t_start")s after Kafka started; lag leaderboard=$(group_lag leaderboard) analytics=$(group_lag analytics); slot holds $(slot_lag)"
 npx tsx src/leaderboard/rebuild.ts --check || true
 log "run 'npm run verify' once the load test has finished"

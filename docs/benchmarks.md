@@ -409,8 +409,8 @@ usual solution mix (about half accepted). One run per row.
 |---|---|
 | Commit-to-Kafka lag (Debezium), p50 / p95 | **512 / 842 ms** (p99 901, max 924; n=120) |
 | Commit-to-leaderboard latency, p95 | **847 ms** (p50 541, max 926; n=97) |
-| Kafka stopped 2 min: events lost / catch-up time | **0 lost** / **11.8 s** after Kafka started (fixed config; 5 min 3 s before the fix, see below) |
-| Kafka Connect killed: events lost / duplicate events absorbed | **0 lost** / **9 duplicates** absorbed; all events consumed 22.9 s after the kill (15 s of it deliberately down) |
+| Kafka stopped 2 min: events lost / catch-up time | **0 lost** / **≤ 9 s** after Kafka started (final run, 200 submissions; 5 min 3 s before the rebalance fix, see below) |
+| Kafka Connect killed: events lost / duplicate events absorbed | **0 lost** / **7 duplicates** absorbed (final run; 9 in the first); both consumers drained 25.4 s after the kill (15 s of it deliberately down) |
 
 **Latency** (`scripts/bench-events.ts`, 120 submissions at 2/s). Both times run from
 `judgedAt` (`now()` in the `commit_result` transaction) to the Kafka broker's append time
@@ -447,6 +447,19 @@ from the WAL afterwards. So judging throughput and time to verdict weren't re-me
 section). The new numbers are the event path's: under 1 s from commit to leaderboard at
 p95, and outages of Kafka or Connect cost lag only, never results. The Kafka-stop run showed
 this directly: 126 submissions judged during the 2-minute outage.
+
+**Final runs on the final code** (finish-phase, 2026-12-13, 200 submissions at 1/s each,
+`verify --since <start>` after each: all 4 checks pass, 200/200 DONE, 0 claimed twice):
+
+- *Kafka stopped 2 min:* 126 judged while it was down, slot grew to 1.9 MB. The analytics
+  consumer had every event 5.9 s after Kafka started. The leaderboard group still showed
+  lag 137 at that moment; `rebuild --check` 9 s after the start found 0 differences, so the
+  leaderboard caught up within 9 s. (The script then counted only the analytics group; it
+  now also waits for both groups' lag to reach 0, checked every ~3 s.) 200/200 events
+  delivered; 4 duplicates absorbed, events Connect sent again after reconnecting.
+- *Kafka Connect SIGKILLed* (15 s down): `RUNNING` again 21.0 s after the kill, both
+  consumer groups drained at 25.4 s, 7 duplicates absorbed, 0 lost, leaderboard 0
+  differences.
 
 Before any load: `snapshot.mode=initial` published the 5903 outbox events already in
 Postgres from Phases 1–3; both consumer groups reached lag 0 and the leaderboard matched
