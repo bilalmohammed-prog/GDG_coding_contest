@@ -188,8 +188,8 @@ Dockerfile.judge
 - [x] Tests: `tests/unit/reconciler.test.ts` (decision table), `tests/integration/reconciler.test.ts` (every row of the table against real Postgres + Redis, conditional give-up, lock exclusion).
 
 **2.2 Redis Sentinel** (§3.5)
-- [ ] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.
-- [ ] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `maxRetriesPerRequest: null`), used by the BullMQ queue and workers.
+- [x] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.
+- [x] `src/shared/redis.ts`: ioredis in Sentinel mode (`sentinels: [...]`, `name: 'judge-primary'`, `failoverDetector`), used by the BullMQ queue and workers. `maxRetriesPerRequest: null` for workers (blocking commands), `1` for producers (API, reconciler) so an outage fails fast.
 
 **2.3 Fault injection and first chaos tests**
 - [ ] An env flag `FAULT_SKIP_ENQUEUE=0.1` that makes the API skip the enqueue 10% of the time, to prove the reconciler catches it. Dev and test only.

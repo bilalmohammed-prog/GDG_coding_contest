@@ -232,7 +232,7 @@ PENDING ──claim──► RUNNING ──commit──► DONE
 
 **Job options:** `jobId: submissionId`, `attempts: 5`, `backoff: { type: 'exponential', delay: 5000 }`, worker `maxStalledCount: 2`.
 
-**Why Sentinel:** Removes Redis as a single point of failure. ioredis supports Sentinel natively. Replication is asynchronous, so a failover can drop the last few writes; the reconciler (§3.9) covers that.
+**Why Sentinel:** Removes Redis as a single point of failure. ioredis supports Sentinel natively: clients are given the Sentinels, never a Redis host, ask them for the current primary, and reconnect on `+switch-master`. Nodes and Sentinels announce compose service names rather than IPs, so a restarted container is still recognised. Replication is asynchronous, so a failover can drop the last few writes; the reconciler (§3.9) covers that.
 
 **Required Redis config:**
 - `appendonly yes`, `appendfsync everysec`: jobs survive restarts, with at most about 1 s of loss.
