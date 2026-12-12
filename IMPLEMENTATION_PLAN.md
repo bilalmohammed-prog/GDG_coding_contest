@@ -252,27 +252,27 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 ### Tasks
 
 **4.1 Kafka + Kafka Connect**
-- [ ] Compose:
+- [x] Compose:
   - `kafka` (KRaft, single broker; `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`)
   - a topic-init step creating `submission.judged` with e.g. 6 partitions
-  - `kafka-connect` using a Debezium Connect image
-- [ ] Migration: `debezium` role with `REPLICATION` and `select` on `event_outbox`.
-- [ ] `infra/kafka-connect/judge-outbox.json` (§3.8) and `register-connector.sh`, which `PUT`s the config to the Connect REST API. The register step is idempotent, so it's safe to run on every `up`.
-- [ ] Check the connector config against the docs for the Debezium version you deploy.
+  - `kafka-connect` using a Debezium Connect image (built: `apache/kafka` + the Debezium Postgres plugin, `infra/kafka-connect/Dockerfile`)
+- [x] Migration: `debezium` role with `REPLICATION` and `select` on `event_outbox`.
+- [x] `infra/kafka-connect/judge-outbox.json` (§3.8) and `register-connector.sh`, which `PUT`s the config to the Connect REST API. The register step is idempotent, so it's safe to run on every `up`.
+- [x] Check the connector config against the docs for the Debezium version you deploy.
 
 **4.2 Leaderboard service** (§3.10)
-- [ ] `src/leaderboard/consumer.ts`: `kafkajs` consumer group `leaderboard`. For each event:
+- [x] `src/leaderboard/consumer.ts`: `kafkajs` consumer group `leaderboard`. For each event:
   - compute `rank_value = round(score × 100) × 10^10 − instructions`
   - `ZADD leaderboard:{problemId} GT rank_value userId`
   - commit offsets **after** the Redis write
-- [ ] `src/leaderboard/ws.ts`: WebSocket server. Broadcast rank changes, sending a snapshot on connect.
-- [ ] `src/leaderboard/rebuild.ts`: rebuild the sorted set from the `submissions` table. Used for recovery and by `verify`.
-- [ ] `web/leaderboard.html`: a minimal live page.
-- [ ] Unit tests for the rank-value packing (ordering, tie-break, precision limits).
+- [x] `src/leaderboard/ws.ts`: WebSocket server. Broadcast rank changes, sending a snapshot on connect.
+- [x] `src/leaderboard/rebuild.ts`: rebuild the sorted set from the `submissions` table. Used for recovery and by `verify`.
+- [x] `web/leaderboard.html`: a minimal live page.
+- [x] Unit tests for the rank-value packing (ordering, tie-break, precision limits).
 
 **4.3 Housekeeping**
-- [ ] Daily outbox cleanup (delete rows older than 7 days), run by the reconciler service on a timer.
-- [ ] A small analytics consumer in a separate consumer group, for example counting verdicts per problem, to show independent consumers.
+- [x] Daily outbox cleanup (delete rows older than 7 days), run by the reconciler service on a timer.
+- [x] A small analytics consumer in a separate consumer group, for example counting verdicts per problem, to show independent consumers.
 
 ### Exit criteria
 - Stopping Kafka for 2 minutes: judging continues; the leaderboard catches up afterwards; `verify` passes.

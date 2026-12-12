@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Judge — live leaderboard</title>
+<style>
+  :root { color-scheme: light dark; --muted: #6b7280; --line: #e5e7eb; --flash: #fef3c7; }
+  @media (prefers-color-scheme: dark) { :root { --line: #374151; --flash: #78350f; } }
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  header { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  #status { color: var(--muted); font-size: .85rem; }
+  #status.live::before { content: "● "; color: #16a34a; }
+  #status.down::before { content: "● "; color: #dc2626; }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
+  td.num, th.num { text-align: right; }
+  tr.changed td { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: var(--flash); } to { background: transparent; } }
+  .empty { color: var(--muted); padding: 1rem .6rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Leaderboard</h1>
+  <select id="problem" aria-label="Problem"></select>
+  <span id="status">connecting…</span>
+</header>
+<table>
+  <thead><tr><th>#</th><th>User</th><th class="num">Score</th><th class="num">Instructions</th></tr></thead>
+  <tbody id="rows"><tr><td class="empty" colspan="4">Waiting for data…</td></tr></tbody>
+</table>
+<script>
+// Live view of leaderboard:{problem} (ARCHITECTURE.md §3.10): a snapshot on connect,
+// then a fresh one after every change. Reconnects with backoff when the service is down.
+const select = document.getElementById('problem');
+const statusEl = document.getElementById('status');
+const rows = document.getElementById('rows');
+let ws, retry = 0, previous = new Map();
+
+function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ''; }
+
+function render(snap) {
+  const seen = new Map();
+  rows.replaceChildren();
+  if (snap.entries.length === 0) {
+    rows.innerHTML = '<tr><td class="empty" colspan="4">No accepted scores yet.</td></tr>';
+  }
+  for (const e of snap.entries) {
+    const key = `${e.score}/${e.instructions}/${e.rank}`;
+    seen.set(e.userId, key);
+    const tr = document.createElement('tr');
+    if (previous.size && previous.get(e.userId) !== key) tr.className = 'changed';
+    for (const [text, cls] of [[e.rank], [e.userId], [e.score.toFixed(2), 'num'], [e.instructions.toLocaleString(), 'num']]) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      if (cls) td.className = cls;
+      tr.append(td);
+    }
+    rows.append(tr);
+  }
+  previous = seen;
+  setStatus(`live · updated ${new Date(snap.at).toLocaleTimeString()}`, 'live');
+}
+
+function connect() {
+  ws?.close();
+  previous = new Map();
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/leaderboard/ws?problem=${encodeURIComponent(select.value)}`);
+  ws.onopen = () => { retry = 0; setStatus('live', 'live'); };
+  ws.onmessage = (m) => { const snap = JSON.parse(m.data); if (snap.problemId === select.value) render(snap); };
+  ws.onclose = (ev) => {
+    if (ev.target !== ws) return;
+    const wait = Math.min(10000, 500 * 2 ** retry++);
+    setStatus(`disconnected · retrying in ${Math.round(wait / 1000)} s`, 'down');
+    setTimeout(connect, wait);
+  };
+}
+
+fetch('/leaderboard/api/problems').then((r) => r.json()).then((problems) => {
+  for (const p of problems) select.append(new Option(p, p));
+  const wanted = new URLSearchParams(location.search).get('problem');
+  if (wanted && problems.includes(wanted)) select.value = wanted;
+  select.onchange = () => { history.replaceState(null, '', `?problem=${select.value}`); connect(); };
+  connect();
+}).catch(() => setStatus('leaderboard service unreachable', 'down'));
+</script>
+</body>
+</html>

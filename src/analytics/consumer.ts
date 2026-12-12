@@ -1,0 +1,113 @@
+// Analytics consumer: counts verdicts per problem from submission.judged, in its own
+// consumer group (`analytics`). It shows two properties of the event pipeline
+// (ARCHITECTURE.md §3.7, §4.4):
+//
+//   * Independent consumers: it reads the same events as the leaderboard at its own
+//     pace; stopping or slowing it doesn't affect the leaderboard.
+//   * Idempotency under at-least-once delivery: HINCRBY alone would count a re-sent
+//     event twice. countEvent.lua counts a submission only the first time it is seen
+//     and counts the repeats separately, which is the measured number of duplicate
+//     events absorbed (Kafka Connect restart test).
+//
+// Redis keys (derived, rebuildable from submission_log):
+//   analytics:verdicts:{problemId}  hash verdict -> count
+//   analytics:seen                  set of counted submission ids
+//   analytics:duplicates            events skipped because already counted
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { Consumer } from 'kafkajs';
+import type { Redis } from 'ioredis';
+import { config } from '../shared/config.js';
+import type { Config } from '../shared/config.js';
+import { createKafka, parseJudgedEvent } from '../shared/kafka.js';
+import type { JudgedEvent } from '../shared/kafka.js';
+import { createRedis, describeRedis } from '../shared/redis.js';
+
+const SCRIPT = readFileSync(new URL('./countEvent.lua', import.meta.url), 'utf8');
+
+export type AnalyticsKeys = { seen: string; dups: string; verdicts: (problemId: string) => string };
+export const ANALYTICS_KEYS: AnalyticsKeys = {
+  seen: 'analytics:seen',
+  dups: 'analytics:duplicates',
+  verdicts: (problemId) => `analytics:verdicts:${problemId}`,
+};
+
+type CountingRedis = Redis & {
+  countEvent(seen: string, verdicts: string, dups: string, submissionId: string, verdict: string): Promise<number>;
+};
+
+export function withCountScript(redis: Redis): CountingRedis {
+  if (!('countEvent' in redis)) redis.defineCommand('countEvent', { numberOfKeys: 3, lua: SCRIPT });
+  return redis as CountingRedis;
+}
+
+/** Counts a batch; returns how many were new and how many were duplicates. */
+export async function countEvents(
+  redis: CountingRedis,
+  events: readonly JudgedEvent[],
+  keys: AnalyticsKeys = ANALYTICS_KEYS,
+): Promise<{ counted: number; duplicates: number }> {
+  let counted = 0;
+  let duplicates = 0;
+  // Sequential per batch keeps it simple; the script is one round trip per event.
+  for (const e of events) {
+    const isNew = await redis.countEvent(keys.seen, keys.verdicts(e.problemId), keys.dups, e.submissionId, e.verdict || 'UNKNOWN');
+    if (isNew === 1) counted++;
+    else duplicates++;
+  }
+  return { counted, duplicates };
+}
+
+export async function startAnalytics(redis: CountingRedis, cfg: Config = config): Promise<Consumer> {
+  const consumer = createKafka(`analytics-${process.pid}`, cfg).consumer({ groupId: cfg.analyticsGroup });
+  await consumer.connect();
+  await consumer.subscribe({ topic: cfg.kafkaTopic, fromBeginning: true });
+  await consumer.run({
+    eachBatchAutoResolve: false,
+    eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
+      if (!isRunning() || isStale()) return;
+      const events = batch.messages.map((m) => parseJudgedEvent(m.value)).filter((e): e is JudgedEvent => e !== null);
+      const { counted, duplicates } = await countEvents(redis, events);
+      if (duplicates > 0) {
+        console.log(`[analytics] partition ${batch.partition}: ${counted} counted, ${duplicates} duplicate event(s) absorbed`);
+      }
+      const last = batch.messages.at(-1);
+      if (last) resolveOffset(last.offset);
+      await commitOffsetsIfNecessary();
+      await heartbeat();
+    },
+  });
+  return consumer;
+}
+
+async function main(): Promise<void> {
+  const redis = withCountScript(createRedis('command'));
+  console.log(`[analytics] consuming ${config.kafkaTopic} as group ${config.analyticsGroup}; redis: ${describeRedis()}`);
+  let consumer: Consumer | null = null;
+  const start = async (): Promise<void> => {
+    try {
+      consumer = await startAnalytics(redis);
+      consumer.on(consumer.events.CRASH, (e) => {
+        const restart = (e.payload as { restart?: boolean }).restart;
+        console.error(`[analytics] consumer crashed: ${e.payload.error.message} (restart by kafkajs: ${restart})`);
+        if (!restart) setTimeout(() => void consumer?.disconnect().finally(() => void start()), 5_000);
+      });
+    } catch (err) {
+      console.error(`[analytics] consumer start failed: ${(err as Error).message}; retrying in 5 s`);
+      setTimeout(() => void start(), 5_000);
+    }
+  };
+  await start();
+  const shutdown = async (signal: string) => {
+    console.log(`[analytics] ${signal} received, stopping`);
+    await consumer?.disconnect().catch(() => undefined);
+    redis.disconnect();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  void main();
+}

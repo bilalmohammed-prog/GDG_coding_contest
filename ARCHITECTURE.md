@@ -49,7 +49,7 @@ flowchart TB
     REC["Reconciler<br/><i>background job</i>"]
 
     PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
-    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets")]
+    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets<br/>leaderboard sets")]
 
     API -- "① rate limit" --> Q
     API -- "② save PENDING" --> PG
@@ -64,7 +64,7 @@ flowchart TB
 
     K -- "⑧ consume" --> LS["Leaderboard service"]
     K --> AN["Analytics / audit"]
-    LS --> LBZ[("Redis<br/>leaderboard")]
+    LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
     classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
@@ -72,7 +72,7 @@ flowchart TB
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
     class NG,API entry
-    class PG,Q,LBZ store
+    class PG,Q store
     class W,REC,DBZ proc
     class K,LS,AN,V events
 ```
@@ -385,34 +385,43 @@ The topic is **partitioned by `user_id`**.
 ---
 
 ### 3.8 Debezium outbox connector (Kafka Connect)
-**What:** Debezium's Postgres connector, running inside Kafka Connect, reads Postgres's write-ahead log (WAL) through logical replication. It's limited to the `event_outbox` table, and its **Outbox Event Router** turns each inserted row into a Kafka message on `submission.judged`, keyed by `user_id`:
+**What:** Debezium's Postgres connector, running inside Kafka Connect, reads Postgres's write-ahead log (WAL) through logical replication. It's limited to the `event_outbox` table, and its **Outbox Event Router** turns each inserted row into a Kafka message on `submission.judged`, keyed by `user_id`. The deployed config is `infra/kafka-connect/judge-outbox.json` (Debezium 3.7, Kafka 4.3). Connect runs from `infra/kafka-connect/Dockerfile`: the `apache/kafka` image the broker already uses, plus the checksum-pinned Debezium Postgres plugin (which includes the Outbox Event Router), instead of the ~820 MB all-connectors Debezium image. The parts of the config that matter:
 
 ```json
 {
-  "name": "judge-outbox",
-  "config": {
-    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
-    "plugin.name": "pgoutput",
-    "database.hostname": "postgres",
-    "database.port": "5432",
-    "database.user": "debezium",
-    "database.dbname": "postgres",
-    "topic.prefix": "judge",
-    "table.include.list": "public.event_outbox",
-    "publication.name": "judge_outbox_pub",
-    "publication.autocreate.mode": "filtered",
-    "slot.name": "judge_outbox_slot",
-    "tombstones.on.delete": "false",
-    "heartbeat.interval.ms": "10000",
-    "transforms": "outbox",
-    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
-    "transforms.outbox.table.field.event.key": "aggregateid",
-    "transforms.outbox.route.topic.replacement": "submission.judged"
-  }
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "plugin.name": "pgoutput",
+  "database.hostname": "postgres",
+  "database.user": "debezium",
+  "database.password": "${env:DEBEZIUM_DB_PASSWORD}",
+  "database.dbname": "judge",
+  "topic.prefix": "judge",
+  "table.include.list": "public.event_outbox",
+  "publication.name": "judge_outbox_pub",
+  "publication.autocreate.mode": "disabled",
+  "slot.name": "judge_outbox_slot",
+  "snapshot.mode": "initial",
+  "tombstones.on.delete": "false",
+  "heartbeat.interval.ms": "10000",
+  "topic.creation.default.replication.factor": "1",
+  "topic.creation.default.partitions": "1",
+  "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+  "transforms": "outbox",
+  "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+  "transforms.outbox.table.field.event.key": "aggregateid",
+  "transforms.outbox.table.expand.json.payload": "true",
+  "transforms.outbox.route.topic.replacement": "submission.judged"
 }
 ```
 
-The database password comes from Kafka Connect's secrets config, not this file. Treat the config as a sketch and check it against the Debezium docs for the version you deploy.
+- **Least privilege.** The connector logs in as `debezium` (`migrations/0006_debezium.sql`): `REPLICATION` plus `SELECT` on `event_outbox`, nothing else. The migration creates the publication itself (`FOR TABLE event_outbox WITH (publish = 'insert')`) and the connector doesn't (`autocreate.mode=disabled`), because creating a table publication needs ownership of the table. `publish = 'insert'` also keeps the cleanup's deletes out of the replication stream.
+- **The password** comes from Kafka Connect's environment through Kafka's `EnvVarConfigProvider` (`${env:…}`), not from the file. It's a local-only credential, like `postgres:postgres`.
+- **Message format.** The key is the bare `user_id` string (partitioning). The value is the outbox `payload` as plain JSON (`expand.json.payload`, no Connect schema envelope), so consumers read the §3.7 event directly.
+- **Topics.** Broker auto-creation is off. `submission.judged` is created by a compose init step (6 partitions, `message.timestamp.type=LogAppendTime`, 7-day retention). Connect creates its own internal topics and Debezium's heartbeat topic (`topic.creation.*`).
+- **`snapshot.mode=initial`:** on the very first start the connector publishes the outbox rows already in the table, then streams. Consumers are idempotent, so a re-sent row is harmless.
+- **Offsets:** Kafka Connect saves the connector's WAL position every 10 s (`OFFSET_FLUSH_INTERVAL_MS`, default 60 s), which bounds how many events are re-sent after a crash.
 
 **Why Debezium here:**
 - **No dual write, no polling.** The event row commits in the same transaction as the result, and Debezium picks it up from the WAL within milliseconds. The worker never has to retry a publish.
@@ -428,7 +437,7 @@ The database password comes from Kafka Connect's secrets config, not this file. 
 
 **Fallback (polling relay):** If logical replication isn't available (for example, if this is ever moved to a managed Postgres that doesn't allow external replication slots), add a `sent_at` column to `event_outbox` and run a small relay instead. It loops `select … where sent_at is null order by created_at limit 100 for update skip locked`, publishes the batch, and sets `sent_at`. The guarantees are the same (at-least-once, nothing lost), but it polls and can reorder events.
 
-**Cleanup:** A daily job deletes outbox rows older than 7 days. Debezium has already read them from the WAL, and `tombstones.on.delete=false` stops the deletes from producing Kafka messages.
+**Cleanup:** The reconciler service deletes outbox rows older than 7 days (`OUTBOX_RETENTION_DAYS`) at start-up and then daily, in batches of 5,000. Debezium has already read them from the WAL, and the publication publishes inserts only, so the deletes never reach Kafka (`tombstones.on.delete=false` is a second guard). `verify`'s one-event-per-DONE-row check only covers rows judged inside the retention window.
 
 ---
 
@@ -462,18 +471,32 @@ For each row:
 ---
 
 ### 3.10 Leaderboard service
-**What:** A Kafka consumer that maintains `leaderboard:{problemId}` as a Redis sorted set and pushes rank changes to connected clients over WebSocket or SSE. It commits Kafka offsets **after** updating Redis (at-least-once).
+**What:** A Kafka consumer (group `leaderboard`, `src/leaderboard/consumer.ts`) that maintains `leaderboard:{problemId}` as Redis sorted sets and serves a live page (`/leaderboard` through Nginx) that gets rank changes over WebSocket. Per batch of events it writes Redis, then marks the offsets processed, so a crash replays the batch (at-least-once).
 
-**Ranking with one number:** The ranking is "higher score wins; on equal score, fewer instructions wins". `ZADD … GT` compares a single number, so both values are packed into one:
+**Ranking with one number:** The ranking is "higher score wins; on equal score, fewer instructions wins". `ZADD … GT` compares a single number, so both values are packed into one (`src/leaderboard/rank.ts`):
 
 ```
 rank_value = round(score × 100) × 10^10 − instructions
 ZADD leaderboard:{problemId} GT rank_value {userId}
 ```
 
-A higher score always gives a higher value, and on equal score fewer instructions gives a higher value. The value stays exact in a double while `instructions < 10^10` and `score × 100 < ~900,000`. Because `GT` only ever raises a value, applying an event twice or out of order gives the same result.
+A higher score always gives a higher value, and on equal score fewer instructions gives a higher value. The value stays exact in a double while `instructions < 10^10` and `round(score × 100) ≤ 900,719`; the packing refuses anything outside that range instead of rounding into a wrong order. Because `GT` only ever raises a value, applying an event twice or out of order gives the same result.
+
+**Zero scores never rank.** `commit_result` emits an event for every verdict but never stores a zero score in `submissions`; the consumer skips those events too, so the board is exactly what `submissions` implies.
+
+**Where the sets live:** in the queue's Sentinel Redis, under `leaderboard:*` (like the rate-limit buckets under `rl:*`). They're derived data, so a separate Redis would add a container without adding safety.
+
+**Live updates across replicas.** Each consumer replica owns only some partitions, so a WebSocket server can't rely on its own consumer to hear about every change. After each batch the consumer `PUBLISH`es the changed problems on `leaderboard-updates`. Every WebSocket server subscribes and sends its browsers a fresh top-N snapshot of those problems, at most every 250 ms each. Snapshots instead of diffs: a browser that missed a push is correct again at the next one.
+
+**Rebuild** (`npm run leaderboard:rebuild`, `--check` to compare only). It is used after Redis data loss or a lost replication slot, and by `verify`. It's safe while the consumer runs:
+1. Read `submissions` (snapshot A), write each problem into a temporary key and `RENAME` it over the live one (atomic: browsers never see an empty board). Sets for problems no longer in the table are deleted.
+2. Read `submissions` again (snapshot B) and `ZADD … GT` it into the live keys.
+
+Step 1 alone could lose an event the consumer applied to the old key between snapshot A and the `RENAME`. An event reaches the consumer only after its transaction committed in Postgres, so anything applied before the `RENAME` is in snapshot B. Everything after lands on the new key. (`tests/integration/leaderboard.test.ts` injects exactly that write and fails without step 2.)
 
 **Why:** Reading a leaderboard from a sorted set is O(log N), versus scanning Postgres on every page load. The sorted set is a **derived view, not a source of truth**: it can be rebuilt from the `submissions` table or by replaying the Kafka topic.
+
+**Analytics consumer** (`src/analytics/consumer.ts`, group `analytics`): counts verdicts per problem, to show independent consumer groups. A plain `HINCRBY` would count a re-sent event twice, so a Lua script counts a submission only if `SADD analytics:seen <id>` added it, and counts repeats in `analytics:duplicates`. That counter is the measured number of duplicate events absorbed.
 
 ---
 
