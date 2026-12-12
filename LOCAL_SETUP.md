@@ -195,6 +195,15 @@ user can't write there. Give it its own folder: `JOB_DIR=/tmp/judge-jobs-dev npm
 docker compose logs -f worker                  # follow worker logs
 docker compose up -d --build worker api        # rebuild after code changes (keep the export!)
 python load_test.py --url http://localhost:8080
+
+# Load tests send everything from one IP: raise the per-IP limit first (Phase 3)
+export RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000
+docker compose up -d --scale api=3 --scale worker=4          # keep the scale on every `up`
+python load_test.py --quiet -n 500                           # burst; per-replica spread at the end
+python load_test.py --quiet --rate 20 --duration 60          # constant arrival rate
+QUEUE_MAX_WAITING=100 docker compose up -d --scale api=3 --scale worker=1   # see backpressure 503s
+scripts/rate-limit-burst.sh 20                               # 1 user: expect 3 x 202, 17 x 429
+npm run bench:ratelimit                                      # limiter cost per request (REDIS_URL)
 docker compose logs -f reconciler sentinel-1     # recovery and failover events
 
 # Chaos (Phase 2), each while a load test runs; then `npm run verify`

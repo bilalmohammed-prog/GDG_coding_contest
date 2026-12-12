@@ -176,17 +176,64 @@ printed a full ioredis stack trace per reconnect attempt, because nothing listen
 
 ## Phase 3 — Scale
 
-| Workers | Throughput (submissions/min) | p95 time to verdict |
-|---|---|---|
-| 1 | | |
-| 2 | | |
-| 4 | | |
+Measured 2026-12-12 on the same laptop (Intel Core 5 210H: 4 performance cores with 2
+hardware threads each + 4 efficiency cores = 12 threads), 3 API replicas behind Nginx,
+default settings except `RATE_LIMIT_IP_PER_MIN` / `RATE_LIMIT_IP_BURST` = 100000 (the load
+test sends everything from one IP). Each worker runs 10 sandboxes (`WORKER_CONCURRENCY=10`,
+as in every earlier phase), each sandbox `--cpus=0.5`. Same 500 solutions as before, sent
+at once; `npm run verify -- --since <start>` after every run. One run per row.
 
-| Rate-limit test (20 requests, 1 user, 3 APIs) | Result |
+### Scaling: 1 → 2 → 4 workers
+
+| Workers | Throughput (verdicts/min) | p50 / p95 time to verdict | Wall time | Host CPU busy (median / max) | Verdicts (acc / WA / RE / TLE) | `verify` |
+|---|---|---|---|---|---|---|
+| 1 | **211.0** | 76.0 / 128.3 s | 142.2 s | 58% / 69% | 424 / 59 / 11 / 6 | pass |
+| 2 | **282.4** (+34%) | 53.4 / 97.0 s | 106.2 s | 95% / 98% | 424 / 59 / 11 / 6 | pass |
+| 4 | **291.0** (+3%) | 53.3 / 95.6 s | 103.1 s | 99% / 99% | **414 / 69** / 11 / 6 | pass |
+
+Spread (from the load-test summary): every run split the 500 submits **167 / 167 / 166**
+over the 3 API replicas; jobs split **254 / 246** over 2 workers and **129 / 129 / 125 /
+117** over 4. 0 load-test errors, 0 rows claimed twice.
+
+**Where the laptop's CPU becomes the limit: between 1 and 2 workers.** One worker's 10
+sandboxes at 0.5 CPU each want ~5 CPUs and keep the host 58% busy; two workers already
+pin it at 95%, so the second worker adds only 34%, and the 3rd and 4th add 3%. That
+flattening is the hardware, not the design: the workers share nothing but the queue and
+Postgres, both idle by comparison. On separate machines each worker would bring its own
+CPUs. Phase 1's 1-worker throughput was 215.2 verdicts/min; 211.0 here (Nginx, 3 APIs,
+the rate limiter) is within its run-to-run range (213.9 – 218.4 then; one run now).
+
+**Oversubscribing the CPU changes verdicts near the time limit.** At 4 workers (40
+sandboxes × 0.5 CPU = 20 CPUs wanted from 12 threads), 10 submissions that were ACCEPTED
+at 1 and 2 workers got one test over the 1.5 s CPU limit (solutions 142, 150, 158, 214,
+293, 345, 353, 385, 417, 457, all "Time Limit Exceeded on test case 6/7"; with the other
+tests passed the verdict is WRONG_ANSWER with partial credit). This is the effect measured
+in Phase 1 ("CPU time and hardware"): sandboxes land on efficiency cores (1.88 s vs 1.21 s)
+and on a busy hyper-thread sibling (2.40 s). CPU time removes queueing effects, not core
+sharing. So identical nodes are not enough for reproducible verdicts: a node must also not
+run more sandbox CPU than it has physical cores (`ARCHITECTURE.md` §4.7). Scores of the
+unaffected submissions don't change (opcode counts).
+
+API submit rate during the burst: 101 req/s (2 workers), 96 req/s (4 workers), lower than
+Phase 2's 134 req/s through one API without Nginx. Not explained yet: these bursts compete
+with up to 40 running sandboxes for a pinned CPU, and the client is one Python process.
+Worth re-measuring on an idle stack (Phase 5, with per-hop metrics).
+
+### Rate limiting and backpressure
+
+| Test | Result |
 |---|---|
-| Accepted / rejected | |
-| Replicas the requests landed on | |
-| Limiter overhead per request | |
+| 20 submits from one user (`scripts/rate-limit-burst.sh`), 3 APIs | **3 × `202`, 17 × `429`**: exactly the bucket size (burst 3); requests landed on **all 3 replicas** (1 accepted on each, 5 – 6 rejected on each). 0.23 s for all 20 |
+| Limiter overhead per submit (`npm run bench:ratelimit -- -n 5000`, host → Redis on loopback, 2 runs) | one bucket (`EVALSHA`): p50 **0.05 ms**, p95 0.21 ms; whole middleware (cached depth + IP + user bucket): p50 **0.10 ms**, p95 0.35 ms, p99 0.54 ms |
+| Backpressure: `QUEUE_MAX_WAITING=100`, 1 worker, 20 submits/s for 60 s (`load_test.py --rate 20 --duration 60`) | **297 × `202`, 903 × `503`**, 0 errors. Waiting count (sampled every 1 s) reached 100 after ~5 s and then **stayed between 98 and 115** for the rest of the minute instead of growing to ~1000. All 297 accepted judged, `verify` pass |
+
+The 15% overshoot (115 vs 100) comes from the depth cache: each of the 3 replicas reads
+the waiting count at most once per second, so up to a second of submits gets in on a stale
+count. A smaller `QUEUE_DEPTH_CACHE_MS` trades Redis calls for a tighter bound.
+
+Nginx: killing one of the 3 API replicas during 150 sequential submits gave **150 × `202`**
+(the dead replica's requests were resent to the others). Recreating all 3 replicas
+(`--force-recreate`) switched traffic to the new ones in < 1 s with no failed requests.
 
 ## Phase 4 — Events
 

@@ -226,12 +226,13 @@ Dockerfile.judge
 - [x] Tests against a real Redis (`tests/integration/rateLimit.test.ts`): burst, refill, cap, TTL, 100 concurrent callers over 5 connections taking exactly `capacity` tokens, `NOSCRIPT` reload; middleware: per-user and per-IP `429` with headers, `503` backpressure spending no tokens, fail open on an unreachable Redis, fail closed after the stale window. `tests/unit/rateLimit.test.ts`: depth cache, single-flight, stale window, timeout.
 
 **3.3 Load testing at scale**
-- [ ] `load_test.py`:
-  - `--rate` and `--duration` flags
+- [x] `load_test.py`:
+  - `--rate` and `--duration` flags (open model: fixed send schedule), plus `--users`
   - per-replica summary from `X-Served-By` / `judgedBy`
-  - status-code breakdown (`202` / `429` / `503`)
-  - optionally, a k6 script for constant-arrival-rate tests
-- [ ] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit.
+  - status-code breakdown (`202` / `429` / `503`); rejections are counted apart from errors and not polled
+  - optionally, a k6 script for constant-arrival-rate tests: **skipped**, `--rate` covers it
+- [x] `scripts/rate-limit-burst.sh` (exit check and `DEMO.md` step 7) and `npm run bench:ratelimit` (limiter cost per request).
+- [x] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit. 211 → 282 → 291 verdicts/min; the CPU is the limit from 2 workers. At 4 workers, oversubscribed sandboxes flipped 10 near-limit verdicts (recorded in `docs/benchmarks.md`, `ARCHITECTURE.md` §4.7).
 
 ### Exit criteria
 - Requests are spread over all API replicas, and jobs over all workers (from the load-test summary).

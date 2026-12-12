@@ -2,6 +2,15 @@
 
 Usage:
     python load_test.py [--url http://localhost:8080] [-n 500] [--quiet]
+    python load_test.py --rate 5 --duration 60      # open model: 5 submits/s for 60 s
+    python load_test.py -n 20 --users 1             # one user: shows the rate limiter
+
+Default: all submissions at once (burst). With --rate/--duration, submissions are sent
+on a fixed schedule whatever the responses (constant arrival rate). 429/503 answers
+are counted as rejections (rate limit / backpressure), not errors, and not polled.
+Behind Nginx with replicas, the summary shows which API served each submit
+(X-Served-By) and which worker judged it (judgedBy). Load tests send every request
+from one IP: raise RATE_LIMIT_IP_PER_MIN / RATE_LIMIT_IP_BURST on the stack first.
 
 The base URL can also come from the JUDGE_URL env var. Prints queueing
 metrics, the verdict summary, and time-to-verdict percentiles (submit sent ->
@@ -22,6 +31,8 @@ API_URL = f"{BASE_URL}/api/submit"
 STATUS_URL = f"{BASE_URL}/api/submission"
 PROBLEM_ID = "top-k-frequent"
 TOTAL_SUBMISSIONS = 500
+USERS = 500
+RATE = None  # submits per second; None = burst
 QUIET = False
 POLL_INTERVAL = 1.0
 # Worker concurrency is 5 (src/worker.ts). 100 jobs => 20 waves.
@@ -10745,7 +10756,7 @@ async def send_submission(client, index, code):
         "language": "python",
         "code": code,
         "problemId": PROBLEM_ID,
-        "user_id": (index % 500) + 1,
+        "user_id": (index % USERS) + 1,
     }
 
     try:
@@ -10758,17 +10769,26 @@ async def send_submission(client, index, code):
             timeout=10.0,
         )
 
+        code = response.status_code
+        served_by = response.headers.get("x-served-by", "-")
+        if code in (429, 503):
+            if not QUIET:
+                print(f"[Job {index + 1:03d}] Rejected {code} by {served_by} "
+                      f"(Retry-After {response.headers.get('retry-after')})")
+            return None, sent_at, code, served_by
+
         response.raise_for_status()
 
         data = response.json()
         submission_id = data.get("submissionId")
 
-        print(
-            f"[Job {index + 1:03d}] "
-            f"Queued -> {submission_id}"
-        )
+        if not QUIET:
+            print(
+                f"[Job {index + 1:03d}] "
+                f"Queued -> {submission_id} via {served_by}"
+            )
 
-        return submission_id, sent_at
+        return submission_id, sent_at, code, served_by
 
     except Exception as e:
         print(
@@ -10776,7 +10796,7 @@ async def send_submission(client, index, code):
             f"Failed to queue -> {e}"
         )
 
-        return None, sent_at
+        return None, sent_at, getattr(getattr(e, "response", None), "status_code", "ERR"), "-"
 
 
 def _result_payload(data):
@@ -10871,6 +10891,7 @@ async def poll_submission(client, index, submission_id, queued_at):
         # DONE = judged (any verdict); FAILED = the judge itself failed (SYSTEM_ERROR).
         if state in ("DONE", "FAILED"):
             return {
+                "judged_by": data.get("judgedBy"),
                 "index": index,
                 "id": submission_id,
                 "state": state,
@@ -10913,53 +10934,83 @@ def percentile(values, p):
 
 
 def parse_args():
-    global BASE_URL, API_URL, STATUS_URL, TOTAL_SUBMISSIONS, POLL_TIMEOUT, QUIET
+    global BASE_URL, API_URL, STATUS_URL, TOTAL_SUBMISSIONS, POLL_TIMEOUT, QUIET, USERS, RATE
     parser = argparse.ArgumentParser(description="Judge load test")
     parser.add_argument("--url", default=BASE_URL, help="API base URL (default: $JUDGE_URL or http://localhost:8080)")
     parser.add_argument("-n", type=int, default=TOTAL_SUBMISSIONS, help="number of submissions (max 1000)")
-    parser.add_argument("--quiet", action="store_true", help="don't print every poll")
+    parser.add_argument("--quiet", action="store_true", help="don't print every submit and poll")
+    parser.add_argument("--rate", type=float, help="submits per second (constant arrival rate); needs --duration")
+    parser.add_argument("--duration", type=float, help="seconds to send for at --rate; sets -n = rate x duration")
+    parser.add_argument("--users", type=int, default=USERS, help="distinct user ids, cycled (default 500)")
     args = parser.parse_args()
-    if not 1 <= args.n <= len(SOLUTIONS):
-        parser.error(f"-n must be between 1 and {len(SOLUTIONS)}")
+    if (args.rate is None) != (args.duration is None):
+        parser.error("--rate and --duration go together")
+    if args.rate is not None:
+        if args.rate <= 0 or args.duration <= 0:
+            parser.error("--rate and --duration must be positive")
+        args.n = max(1, round(args.rate * args.duration))
+        RATE = args.rate
+    if args.n < 1:
+        parser.error("-n must be at least 1")
+    if args.users < 1:
+        parser.error("--users must be at least 1")
+    USERS = args.users
     BASE_URL = args.url.rstrip("/")
     API_URL = f"{BASE_URL}/api/submit"
     STATUS_URL = f"{BASE_URL}/api/submission"
     TOTAL_SUBMISSIONS = args.n
     POLL_TIMEOUT = (TOTAL_SUBMISSIONS / WORKER_CONCURRENCY) * MAX_JOB_SECONDS + 60.0
+    if RATE is not None:
+        POLL_TIMEOUT += TOTAL_SUBMISSIONS / RATE
     QUIET = args.quiet
 
 
 async def main():
 
+    mode = f"at {RATE:g}/s" if RATE else "at once"
     print(
-        f"🚀 Sending {TOTAL_SUBMISSIONS} submissions "
-        f"to {API_URL}\n"
+        f"🚀 Sending {TOTAL_SUBMISSIONS} submissions {mode} "
+        f"from {USERS} users to {API_URL}\n"
     )
 
     start_time = time.time()
 
     async with httpx.AsyncClient(limits=HTTP_LIMITS) as client:
 
-        submit_tasks = [
-            send_submission(client, i, SOLUTIONS[i])
-            for i in range(TOTAL_SUBMISSIONS)
-        ]
+        async def scheduled(i):
+            # Open model: submit i leaves at start + i / RATE, however slow the
+            # earlier ones were.
+            if RATE:
+                delay = start_time + i / RATE - time.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            return await send_submission(client, i, SOLUTIONS[i % len(SOLUTIONS)])
+
+        submit_tasks = [scheduled(i) for i in range(TOTAL_SUBMISSIONS)]
 
         queued = await asyncio.gather(*submit_tasks)
         submission_ids = [item[0] for item in queued]
         queued_at = [item[1] for item in queued]
+        codes = [item[2] for item in queued]
+        served_by = [item[3] for item in queued]
 
         queue_time = time.time() - start_time
 
         successful = sum(1 for s in submission_ids if s is not None)
-        failed = TOTAL_SUBMISSIONS - successful
+        rejected = sum(1 for c in codes if c in (429, 503))
+        failed = TOTAL_SUBMISSIONS - successful - rejected
 
         print("\n" + "=" * 50)
         print("📊 API QUEUING METRICS")
         print("=" * 50)
         print(f"Total Sent          : {TOTAL_SUBMISSIONS}")
         print(f"Successfully Queued : {successful}")
+        print(f"Rejected (429/503)  : {rejected}")
         print(f"Failed              : {failed}")
+        code_counts = {}
+        for c in codes:
+            code_counts[str(c)] = code_counts.get(str(c), 0) + 1
+        print("Status codes        : " + ", ".join(f"{k} x{v}" for k, v in sorted(code_counts.items())))
         print(f"Time Taken          : {queue_time:.2f}s")
         if queue_time > 0:
             print(f"API Throughput      : {TOTAL_SUBMISSIONS / queue_time:.2f} req/sec")
@@ -10978,6 +11029,9 @@ async def main():
         ]
 
         results = await asyncio.gather(*poll_tasks)
+        for r, c in zip(results, codes):
+            if c in (429, 503):
+                r["state"] = f"rejected_{c}"
 
         poll_time = time.time() - poll_start
 
@@ -10998,23 +11052,44 @@ async def main():
     for key, count in sorted(status_counts.items(), key=lambda x: -x[1]):
         print(f"{key:25s} : {count}")
 
+    # Which API replica took each submit, and which worker judged it.
+    def tally(values):
+        counts = {}
+        for v in values:
+            counts[v] = counts.get(v, 0) + 1
+        return counts
+
+    print("\n" + "-" * 90)
+    print("🧭 SPREAD OVER REPLICAS")
+    print("-" * 90)
+    api_counts = tally(served_by)
+    print(f"API replicas (X-Served-By, all submits) : {len([k for k in api_counts if k != '-'])}")
+    for host, count in sorted(api_counts.items(), key=lambda x: -x[1]):
+        print(f"  {host:24s} : {count}")
+    # judgedBy is hostname:pid:random; group by host (one worker per container).
+    worker_counts = tally((r.get("judged_by") or "-").split(":")[0] for r in results if "latency_s" in r)
+    print(f"Workers (judgedBy, judged submissions)  : {len([k for k in worker_counts if k != '-'])}")
+    for host, count in sorted(worker_counts.items(), key=lambda x: -x[1]):
+        print(f"  {host:24s} : {count}")
+
     # Time to verdict: only submissions that reached a terminal state.
     finished = [r for r in results if "latency_s" in r]
-    errors = TOTAL_SUBMISSIONS - sum(1 for r in finished if r["state"] == "DONE")
+    accepted = successful
+    errors = accepted + failed - sum(1 for r in finished if r["state"] == "DONE")
     print("\n" + "-" * 90)
     print("⏱  TIME TO VERDICT (submit sent -> verdict seen)")
     print("-" * 90)
     if finished:
         latencies = [r["latency_s"] for r in finished]
         span = max(r["verdict_at"] for r in finished) - start_time
-        print(f"Verdicts             : {len(finished)}/{TOTAL_SUBMISSIONS}")
+        print(f"Verdicts             : {len(finished)}/{accepted} accepted ({rejected} rejected by limits)")
         print(f"p50                  : {percentile(latencies, 50):.2f}s")
         print(f"p95                  : {percentile(latencies, 95):.2f}s")
         print(f"max                  : {max(latencies):.2f}s")
         print(f"mean                 : {statistics.mean(latencies):.2f}s")
         print(f"Wall time            : {span:.2f}s")
         print(f"Throughput           : {len(finished) / span * 60:.1f} verdicts/min")
-    print(f"Errors               : {errors} (queue failures, timeouts, failed jobs)")
+    print(f"Errors               : {errors} (queue failures, timeouts, failed jobs; rejections not counted)")
 
     print("\n" + "-" * 90)
     print(f"{'Idx':>4} {'Submission ID':24} {'Status':18} {'Score':>7} {'Error'}")
@@ -11028,7 +11103,7 @@ async def main():
         error = (r["error"] or "")[:50]
         sid = r["id"] or "-"
         print(f"{idx:>4} {sid!s:24} {status:18} {score!s:>7} {error}")
-        if r["score"] is None and r["state"] not in ("queue_failed",):
+        if r["score"] is None and r["state"] != "queue_failed" and not r["state"].startswith("rejected_"):
             missing_score.append(r)
 
     print("=" * 90)

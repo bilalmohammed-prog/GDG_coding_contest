@@ -16,7 +16,8 @@
     "test:integration": "vitest run tests/integration",
     "diagram": "mmdc -i docs/architecture.mmd -o docs/architecture.png",
     "verify": "tsx scripts/verify.ts",
-    "bench:db": "tsx scripts/bench-db.ts"
+    "bench:db": "tsx scripts/bench-db.ts",
+    "bench:ratelimit": "tsx scripts/bench-ratelimit.ts"
   },
   "keywords": [],
   "author": "",
