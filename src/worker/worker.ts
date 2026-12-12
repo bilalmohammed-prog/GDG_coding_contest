@@ -5,6 +5,7 @@
 // release_submission / mark_failed). Workers never write submissions or
 // event_outbox directly (CLAUDE.md invariant #3).
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import util from 'node:util';
 import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
@@ -47,8 +48,11 @@ async function checkJudgeImage(): Promise<void> {
 }
 await checkJudgeImage();
 
-// One process per container, so hostname:pid names the lease holder.
-export const WORKER_ID = `${os.hostname()}:${process.pid}`;
+// Lease holder name: hostname:pid:<random>. In a container the pid is always the same
+// and a restarted container keeps its hostname, so without the random part a restarted
+// worker would carry the dead one's name (and could release its leases). Chaos scripts
+// match on the `hostname:` prefix.
+export const WORKER_ID = `${os.hostname()}:${process.pid}:${randomBytes(4).toString('hex')}`;
 
 type ClaimStatus = 'CLAIMED' | 'DONE' | 'RUNNING' | 'FAILED' | 'PENDING' | 'MISSING';
 type SubmissionRow = { code: string; language: string; problem_id: string; lease_until: Date | null };

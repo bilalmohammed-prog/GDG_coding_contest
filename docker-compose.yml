@@ -136,8 +136,9 @@ services:
       PORT: "3000"
       # Dev/test only: skip this fraction of enqueues to exercise the reconciler.
       FAULT_SKIP_ENQUEUE: ${FAULT_SKIP_ENQUEUE:-0}
-    # 8080 is the public entry point; Nginx takes it over in Phase 3.
-    ports: ["${API_HOST_PORT:-8080}:3000"]
+      # Behind Nginx: trust one proxy hop for the client address (rate limiting).
+      TRUST_PROXY: "1"
+    # No host port: replicas are reached through nginx (`--scale api=N`).
     depends_on:
       migrate: { condition: service_completed_successfully }
       sentinel-1: { condition: service_healthy }
@@ -145,6 +146,22 @@ services:
       sentinel-3: { condition: service_healthy }
     healthcheck:
       test: [CMD, node, -e, "fetch('http://localhost:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Public entry point: round-robin over the api replicas (ARCHITECTURE.md §3.1).
+  nginx:
+    image: nginx:1.28-alpine
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports: ["${API_HOST_PORT:-8080}:80"]
+    networks: [judge-net]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1/nginx-healthz]
       interval: 5s
       timeout: 3s
       retries: 10

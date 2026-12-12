@@ -45,14 +45,20 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `sentinel-1/2/3` | `redis:7` | none (26379 inside) | Sentinel, master name `judge-primary`, quorum 2, 5 s down-after (`infra/redis/sentinel.conf`) |
 | `migrate` | `judge-app` | none | One-shot: applies `migrations/*.sql`, exits 0 |
 | `judge-image` | `contest-judge` | none | Build-only: builds the sandbox image, exits 0 |
-| `api` | `judge-app` | `0.0.0.0:8080` → `3000` | HTTP API |
+| `nginx` | `nginx:1.28-alpine` | `0.0.0.0:8080` → `80` | Entry point: round-robin over the `api` replicas (`infra/nginx/nginx.conf`) |
+| `api` | `judge-app` | none (3000 inside, reached through `nginx`) | HTTP API; scale with `--scale api=N` |
 | `worker` | `judge-app` | none | Judges submissions in Docker sandboxes |
 | `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap |
 
-Postgres and Redis are bound to `127.0.0.1` only. The API on 8080 listens on all interfaces.
+Postgres and Redis are bound to `127.0.0.1` only. Nginx on 8080 listens on all interfaces.
+Every API response carries `X-Served-By: <container hostname>`.
 
 Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
-api, worker, reconciler (the worker also waits for `judge-image`).
+api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
+
+**Replicas.** `docker compose up -d --scale api=3 --scale worker=4`. Nginx re-resolves
+`api` every 5 s, so scaling up or down needs no Nginx restart. A replica killed with
+`docker kill` stays down (Docker treats it as a manual stop) until `docker start`.
 
 **Who is primary.** The compose names are only the starting roles. After a failover
 (`scripts/chaos/kill-redis-primary.sh`), ask Sentinel:
@@ -112,6 +118,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `REDIS_SENTINELS` | empty | `sentinel-1:26379,sentinel-2:26379,sentinel-3:26379` | Sentinel mode: ask these for the current primary |
 | `REDIS_SENTINEL_NAME` | `judge-primary` | `judge-primary` | Sentinel master name |
 | `ENQUEUE_TIMEOUT_MS` | `2000` | | Longest the API waits for an enqueue; after that it answers `202` anyway (the reconciler re-queues) |
+| `TRUST_PROXY` | `0` | `1` (api) | Proxy hops Express trusts for the client address (`X-Forwarded-For` from Nginx) |
 | `FAULT_SKIP_ENQUEUE` | `0` | `${FAULT_SKIP_ENQUEUE:-0}` (api) | **Dev/test only.** Fraction (0–1) of submits whose enqueue the API skips, to exercise the reconciler |
 | `RECONCILER_INTERVAL_SECONDS` | `30` | `${…:-30}` | Time between reconciler passes |
 | `RECONCILER_PENDING_AGE_SECONDS` | `120` | `${…:-120}` | A `PENDING` row unchanged this long is checked against BullMQ |
@@ -140,7 +147,7 @@ Compose-only (picks the host ports):
 |---|---|---|
 | `POSTGRES_HOST_PORT` | `5432` | `5433` |
 | `REDIS_HOST_PORT` | `6379` | `6380` |
-| `API_HOST_PORT` | `8080` | `8080` |
+| `API_HOST_PORT` | `8080` | `8080` (Nginx) |
 
 Host-side tools:
 

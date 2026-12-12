@@ -89,7 +89,7 @@ Set `name: judge` in `docker-compose.yml` so container names are predictable (`j
 ```bash
 docker compose up -d --scale api=3 --scale worker=4
 docker compose ps                                  # everything "running"/"healthy"
-curl -s localhost:8080/health                      # through Nginx
+curl -s localhost:8080/healthz                     # through Nginx
 curl -s localhost:8083/connectors/judge-outbox/status | jq .connector.state   # "RUNNING"
 ```
 

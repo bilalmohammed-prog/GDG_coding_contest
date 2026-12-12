@@ -65,3 +65,10 @@ describe('loadConfig: Phase 2 settings', () => {
     expect(() => loadConfig({ FAULT_SKIP_ENQUEUE: '10' })).toThrow(/FAULT_SKIP_ENQUEUE/);
   });
 });
+
+describe('loadConfig: Phase 3 settings', () => {
+  it('trusts no proxy unless TRUST_PROXY is set (compose sets 1, behind Nginx)', () => {
+    expect(loadConfig({}).trustProxy).toBe(0);
+    expect(loadConfig({ TRUST_PROXY: '1' }).trustProxy).toBe(1);
+  });
+});

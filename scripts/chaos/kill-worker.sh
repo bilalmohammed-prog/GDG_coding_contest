@@ -18,7 +18,7 @@ timeout=${CHAOS_TIMEOUT_SECONDS:-600}
 cid=$(docker compose ps -q worker | sed -n "${replica}p")
 [ -n "$cid" ] || { log "no worker replica #$replica"; exit 1; }
 name=$(docker inspect -f '{{.Name}}' "$cid" | sed 's#^/##')
-# worker_id is hostname:pid, and a container's hostname is its short id.
+# worker_id is hostname:pid:random, and a container's hostname is its short id.
 host=${cid:0:12}
 
 log "waiting for $name ($host) to hold leases…"

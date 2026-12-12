@@ -118,6 +118,12 @@ The numbers match the diagram.
 
 **Alternatives considered:** A cloud load balancer or Kubernetes Ingress. Both are equivalent here; Nginx keeps the project runnable locally with Docker Compose.
 
+**As built (`infra/nginx/nginx.conf`):**
+- `server api:3000 resolve` with Docker's DNS (`valid=5s`): Nginx re-resolves the replica list, so `--scale api=N` and restarted containers need no reload.
+- Health checks are **passive** (`max_fails=1 fail_timeout=5s`); active checks are an Nginx Plus feature.
+- `proxy_next_upstream error timeout non_idempotent`: when a replica dies, the request, `POST /api/submit` included, is resent to another one. Resending a POST is safe only because submits carry an `Idempotency-Key` (§3.2): if the dead replica had already saved the row, the resend returns the same `submissionId`. Measured: killing one of 3 replicas during 150 submits gave 150 × `202`.
+- The API sets `X-Served-By: <hostname>` and trusts one proxy hop (`TRUST_PROXY=1`) for the client address used by the per-IP limit.
+
 ---
 
 ### 3.2 API tier (Express, stateless)
@@ -279,7 +285,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → `LeaseHeld`: the worker moves the job to BullMQ's delayed set until `lease_until` + 1 s. By then the holder has either finished (`DONE`) or its lease has expired (claimable). This uses no retry attempt: plain exponential backoff (5 + 10 + 20 + 40 = 75 s) would end before a 90 s lease and spend attempts meant for infrastructure errors, marking a healthy submission `FAILED`. Clock skew between a worker and Postgres only shifts when the retry happens; the claim itself decides with Postgres `now()`.
 
-   **Lease holder:** `worker_id` is `hostname:pid`, so leases taken by different worker processes on one machine are told apart.
+   **Lease holder:** `worker_id` is `hostname:pid:<random>`, chosen at start-up. The hostname and pid tell apart processes on different machines and on one machine; the random part tells apart a restarted container from the one that died, since it keeps both its hostname and (in a container) its pid. Without it, the restarted worker could release a lease it never took.
 
    **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 20 s). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
 

@@ -1,5 +1,6 @@
 // HTTP API: validate, save the submission to Postgres, then enqueue it
 // (save before enqueue: CLAUDE.md invariant #2). Status reads Postgres, never BullMQ.
+import os from 'node:os';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { config } from '../shared/config.js';
@@ -28,6 +29,13 @@ async function enqueueWithTimeout(submissionId: string): Promise<void> {
     clearTimeout(timer);
   }
 }
+// Which replica answered, for the load test's per-replica summary and the demo.
+const SERVED_BY = os.hostname();
+app.set('trust proxy', config.trustProxy);
+app.use((_req, res, next) => {
+  res.set('X-Served-By', SERVED_BY);
+  next();
+});
 app.use(express.json({ limit: '64kb' }));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -115,8 +123,12 @@ app.get('/api/submission/:id', async (req, res) => {
     const { rows } = await db.query<{
       id: string; status: string; verdict: string | null; score: number | null;
       instructions: number | null; error: string | null; attempts: number;
+      judgedBy: string | null;
     }>(
-      `SELECT id, status, verdict, score, instructions, error, attempts
+      // judgedBy: the last worker to claim it (hostname:pid:random). After a lease
+      // takeover that is the new holder, which is fine for a load-spread summary.
+      `SELECT id, status, verdict, score, instructions, error, attempts,
+              worker_id AS "judgedBy"
          FROM submission_log WHERE id = $1`,
       [id],
     );

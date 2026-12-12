@@ -54,6 +54,10 @@ export function loadConfig(env: Env = process.env) {
     redisSentinelName: str(env, 'REDIS_SENTINEL_NAME', 'judge-primary'),
     queueName: str(env, 'QUEUE_NAME', 'code-submissions'),
 
+    // Proxy hops to trust for the client address (Express `trust proxy`): 1 behind
+    // Nginx, 0 when the API is reached directly.
+    trustProxy: int(env, 'TRUST_PROXY', 0),
+
     // API guards (ARCHITECTURE.md §3.2).
     maxCodeLength: int(env, 'MAX_CODE_LENGTH', 50_000),
     // BullMQ retry policy for infrastructure errors (verdicts are never retried).
