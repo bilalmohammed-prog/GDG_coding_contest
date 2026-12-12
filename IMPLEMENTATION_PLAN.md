@@ -129,26 +129,26 @@ Dockerfile.judge
 - [x] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
 
 **1.2 API: save before enqueue** (§3.2)
-- [ ] `POST /api/submit`:
+- [x] `POST /api/submit`:
   - require an `Idempotency-Key` header
   - `insert … on conflict (user_id, idempotency_key) do nothing returning id`, falling back to selecting the existing row
   - then `queue.add('eval-job', { submissionId }, { jobId: submissionId, attempts: 5, backoff: { type: 'exponential', delay: 5000 }, removeOnComplete: { age: 3600 }, removeOnFail: { age: 86400 } })`
   - return `202`. If the enqueue fails, still return `202`, because the reconciler (Phase 2) recovers it.
-- [ ] Job data carries only `submissionId`; the worker loads the code from Postgres, so the job is small and Postgres stays the source of truth.
-- [ ] `GET /api/submission/:id` reads `submission_log`, not BullMQ. This also removes today's "completed before returnvalue" workaround in `src/index.ts`.
-- [ ] Guards: `express.json({ limit: '64kb' })` and a maximum code length.
+- [x] Job data carries only `submissionId`; the worker loads the code from Postgres, so the job is small and Postgres stays the source of truth.
+- [x] `GET /api/submission/:id` reads `submission_log`, not BullMQ. This also removes today's "completed before returnvalue" workaround in `src/index.ts`.
+- [x] Guards: `express.json({ limit: '64kb' })` and a maximum code length.
 
 **1.3 Worker: claim → judge → commit** (§3.6)
-- [ ] Split `src/worker.ts` into `worker.ts` (BullMQ wiring), `judge.ts` (docker run + parse + score) and `driver.py.ts` (script builder). `judge.ts` becomes a pure function of `(code, problem)` → result, so it's unit-testable.
-- [ ] Claim handling:
+- [x] Split `src/worker.ts` into `worker.ts` (BullMQ wiring), `judge.ts` (docker run + parse + score) and `driver.py.ts` (script builder). `judge.ts` becomes a pure function of `(code, problem)` → result, so it's unit-testable.
+- [x] Claim handling:
   - `CLAIMED` → judge
   - `DONE` → return without work
   - `RUNNING` → throw `LeaseHeld`
-- [ ] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
-- [ ] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
-- [ ] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
-- [ ] Worker options: `maxStalledCount: 2`. Use `hostname` as `worker_id`.
-- [ ] Graceful shutdown: `SIGTERM` → `await worker.close()`.
+- [x] Commit via `select commit_result(…)`. Log when it returns `false` (duplicate run).
+- [x] **Retry vs. verdict split:** an `InfraError` class for Docker daemon, DB and disk failures. On `InfraError`, call `release_submission` then rethrow. Contestant failures (wrong answer, TLE, runtime error, sandbox crash) are verdicts and get committed.
+- [x] `worker.on('failed')` on the final attempt → `mark_failed(id, 'SYSTEM_ERROR', reason)`.
+- [x] Worker options: `maxStalledCount: 2`. Use `hostname` as `worker_id`.
+- [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
 - [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
@@ -159,7 +159,7 @@ Dockerfile.judge
 - [ ] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
 - [ ] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
 - [ ] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
-- [ ] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
+- [x] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
 
 **1.6 Verification tooling** (§8)
 - [ ] `scripts/verify.ts` v1 (`npm run verify`): no non-terminal rows, every best score equals the maximum recomputed from `DONE` rows, exactly one outbox row per `DONE` row and none otherwise.

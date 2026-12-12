@@ -279,6 +279,8 @@ Kafka is used where it fits: fan-out of result events (§3.7).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → throw a `LeaseHeld` error, so BullMQ retries with backoff. By the next attempt the holder has either finished (`DONE`) or its lease has expired (claimable).
 
+   **Lease holder:** `worker_id` is `hostname:pid`, so leases taken by different worker processes on one machine are told apart.
+
    **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 20 s). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
 
 2. **Commit the result, the best score and the event in one transaction.**

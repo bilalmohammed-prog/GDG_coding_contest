@@ -242,10 +242,10 @@ Upstash queue) was the actual fix underlying most of the individual bugs above.
 
 ```
 src/
-  shared/      config.ts (all env settings), db.ts (pg Pool), queue.ts (BullMQ queue)
+  shared/      config.ts (all env settings), db.ts (pg Pool), queue.ts (BullMQ queue + enqueue)
   api/         server.ts: POST /api/submit, GET /api/submission/:id, GET /healthz
-  worker/      worker.ts (BullMQ worker + persistence), judge.ts (docker run + scoring),
-               driver.py.ts (driver script run inside the sandbox)
+  worker/      worker.ts (claim -> judge -> commit), judge.ts (docker run + scoring),
+               driver.py.ts (driver script run inside the sandbox), errors.ts (InfraError, LeaseHeld)
   problems/    types.ts (ProblemModule contract), index.ts (registry), topKFrequent.ts
 migrations/    numbered SQL files, applied by scripts/migrate.ts
 tests/         unit/ and integration/ (vitest)
@@ -281,7 +281,8 @@ tests. See `LOCAL_SETUP.md`.
 
 ## 9. API Reference
 
-**`POST /api/submit`**
+**`POST /api/submit`**, with header `Idempotency-Key: <uuid>` (required; retrying with
+the same key returns the same submission)
 ```json
 {
   "code": "def topKFrequent(nums, k):\n    ...",
@@ -290,23 +291,23 @@ tests. See `LOCAL_SETUP.md`.
   "user_id": 1
 }
 ```
-→ `{ "status": "QUEUED", "submissionId": "123" }`
+→ `202 { "status": "QUEUED", "submissionId": "6f1c…" }`
 
 **`GET /api/submission/:id`**
 →
 ```json
 {
-  "id": "123",
-  "state": "completed",
-  "result": {
-    "status": "ACCEPTED",
-    "score": 62.5,
-    "instructions": 48213,
-    "error": ""
-  },
-  "failedReason": null
+  "id": "6f1c…",
+  "status": "DONE",
+  "verdict": "ACCEPTED",
+  "score": 16.25,
+  "instructions": 48213,
+  "error": null,
+  "attempts": 1
 }
 ```
+`status` is `PENDING`, `RUNNING`, `DONE` or `FAILED`. A `FAILED` submission has verdict
+`SYSTEM_ERROR`: the judge failed, not the contestant's code.
 
 ## 10. Load Testing
 

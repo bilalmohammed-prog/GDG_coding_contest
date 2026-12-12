@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { ProblemModule } from '../../src/problems/types.js';
 import { topKFrequentProblem } from '../../src/problems/topKFrequent.js';
-import { ALL_PASSED_BONUS, buildDockerArgs, scoreDriverResults } from '../../src/worker/judge.js';
-import type { DriverTestResult } from '../../src/worker/judge.js';
+import { ALL_PASSED_BONUS, buildDockerArgs, classifySandboxRun, EXIT_MARKER, scoreDriverResults } from '../../src/worker/judge.js';
+import type { DriverTestResult, SandboxRun } from '../../src/worker/judge.js';
+import { InfraError } from '../../src/worker/errors.js';
 import { buildDriverScript } from '../../src/worker/driver.py.js';
 
 // A tiny problem so scores are easy to compute by hand:
@@ -104,10 +105,14 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
     expect(args[i + 1]).toMatch(/^\/tmp:.*\bnoexec\b/);
   });
 
-  it('mounts job files read-only and wraps python in timeout', () => {
+  it('mounts job files read-only and wraps python in timeout, reporting its exit status', () => {
     expect(args).toContain('/tmp/judge-jobs/job_1/driver.py:/app/driver.py:ro');
     expect(args).toContain('/tmp/judge-jobs/job_1/tests.json:/app/tests.json:ro');
-    expect(args.slice(-4)).toEqual(['timeout', '30s', 'python', '/app/driver.py']);
+    expect(args.slice(-3)).toEqual(['sh', '-c', `timeout 30s python /app/driver.py; echo "${EXIT_MARKER}$?" >&2`]);
+  });
+
+  it('rejects a non-integer timeout (it is interpolated into the shell command)', () => {
+    expect(() => buildDockerArgs({ solutionPath: 'a', testsPath: 'b', image: 'i', containerTimeoutSeconds: 1.5 })).toThrow();
   });
 
   it('never adds privileged or host-network flags', () => {
@@ -121,5 +126,49 @@ describe('buildDriverScript', () => {
     expect(s).toContain('def f(x):\n    return x');
     expect(s).toContain('output = f(**test)');
     expect(s).toContain('signal.alarm(3)');
+  });
+});
+
+describe('classifySandboxRun: verdict vs. InfraError (CLAUDE.md #6)', () => {
+  const ran = (exit: number, stdout = '', stderr = ''): SandboxRun =>
+    ({ ok: true, stdout, stderr: `${stderr}${stderr ? '\n' : ''}${EXIT_MARKER}${exit}\n` });
+  const threw = (props: Record<string, unknown>): SandboxRun =>
+    ({ ok: false, error: Object.assign(new Error('Command failed'), props) });
+
+  it('exit 0: the driver output, to be scored', () => {
+    expect(classifySandboxRun(ran(0, '[]'), 30)).toEqual({ kind: 'output', stdout: '[]' });
+  });
+
+  it('python exit 1 (e.g. SyntaxError): RUNTIME_ERROR with stderr, marker stripped', () => {
+    expect(classifySandboxRun(ran(1, '', 'SyntaxError: invalid syntax'), 30))
+      .toEqual({ kind: 'verdict', status: 'RUNTIME_ERROR', error: 'SyntaxError: invalid syntax' });
+  });
+
+  it('contestant faking a Docker exit code (125) is still just a verdict', () => {
+    expect(classifySandboxRun(ran(125), 30)).toMatchObject({ kind: 'verdict', status: 'RUNTIME_ERROR' });
+  });
+
+  it('timeout (124): TIME_LIMIT_EXCEEDED; OOM kill (137): RUNTIME_ERROR', () => {
+    expect(classifySandboxRun(ran(124), 30)).toMatchObject({ status: 'TIME_LIMIT_EXCEEDED', error: 'Container exceeded 30s overall limit' });
+    expect(classifySandboxRun(ran(137), 30)).toMatchObject({ status: 'RUNTIME_ERROR', error: expect.stringMatching(/memory/) });
+  });
+
+  it('output over the buffer limit: a verdict, not a retry', () => {
+    expect(classifySandboxRun(threw({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }), 30))
+      .toMatchObject({ kind: 'verdict', status: 'RUNTIME_ERROR', error: 'Output limit exceeded' });
+  });
+
+  it.each([
+    ['daemon unreachable', { code: 1, stderr: 'failed to connect to the docker API' }],
+    ['docker run failed (image missing)', { code: 125, stderr: 'Unable to find image' }],
+    ['sandbox shell missing', { code: 127 }],
+    ['docker CLI not installed', { code: 'ENOENT' }],
+    ['docker CLI killed', { code: null, signal: 'SIGKILL' }],
+  ])('%s: InfraError', (_name, props) => {
+    expect(() => classifySandboxRun(threw(props), 30)).toThrow(InfraError);
+  });
+
+  it('no exit marker (sandbox died before reporting): InfraError', () => {
+    expect(() => classifySandboxRun({ ok: true, stdout: '', stderr: 'oops' }, 30)).toThrow(InfraError);
   });
 });

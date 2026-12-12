@@ -67,14 +67,14 @@ docker compose exec redis redis-cli                      # redis-cli
 
 | Method | Path | Notes |
 |---|---|---|
-| `POST` | `/api/submit` | JSON `{ code, language: "python", problemId, user_id }` → `{ status: "QUEUED", submissionId }` |
-| `GET` | `/api/submission/:id` | `{ id, state, result, failedReason }`; `state` is `completed` once judged |
+| `POST` | `/api/submit` | Header `Idempotency-Key` (required, ≤128 chars). JSON `{ code, language: "python", problemId, user_id }` → `202 { status: "QUEUED", submissionId }` (a UUID). Same user + key again → the same `submissionId`. `400` bad input, `413` too large, `503` Postgres down |
+| `GET` | `/api/submission/:id` | Reads `submission_log`: `{ id, status, verdict, score, instructions, error, attempts }`. `status` is `PENDING`/`RUNNING`/`DONE`/`FAILED`; `verdict` is `SYSTEM_ERROR` when the judge itself failed |
 | `GET` | `/healthz` | `{ "ok": true }` |
 
 ```bash
-curl -s -XPOST localhost:8080/api/submit -H 'content-type: application/json' \
+curl -s -XPOST localhost:8080/api/submit -H 'content-type: application/json' -H "Idempotency-Key: $(uuidgen)" \
   -d '{"code":"def topKFrequent(nums, k):\n    from collections import Counter\n    return [x for x,_ in Counter(nums).most_common(k)]\n","language":"python","problemId":"top-k-frequent","user_id":1}'
-curl -s localhost:8080/api/submission/1
+curl -s localhost:8080/api/submission/<submissionId>
 ```
 
 ## Environment variables
@@ -88,7 +88,11 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `DB_POOL_MAX` | `10` | | `pg.Pool` size |
 | `REDIS_URL` | `redis://localhost:6379` | `redis://redis:6379` | Redis |
 | `QUEUE_NAME` | `code-submissions` | | BullMQ queue name |
+| `MAX_CODE_LENGTH` | `50000` | | API rejects longer code with `413` |
+| `JOB_ATTEMPTS` | `5` | | BullMQ attempts per job (infrastructure errors only; verdicts aren't retried) |
+| `JOB_BACKOFF_MS` | `5000` | | First retry delay, doubled each attempt |
 | `WORKER_CONCURRENCY` | `10` | `${WORKER_CONCURRENCY:-10}` | Parallel jobs per worker |
+| `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
 | `TEST_TIME_LIMIT_SECONDS` | `3` | | Per-test-case limit (SIGALRM in the sandbox) |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |

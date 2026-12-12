@@ -26,7 +26,16 @@ export function loadConfig(env: Env = process.env) {
     redisUrl: str(env, 'REDIS_URL', 'redis://localhost:6379'),
     queueName: str(env, 'QUEUE_NAME', 'code-submissions'),
 
+    // API guards (ARCHITECTURE.md §3.2).
+    maxCodeLength: int(env, 'MAX_CODE_LENGTH', 50_000),
+    // BullMQ retry policy for infrastructure errors (verdicts are never retried).
+    jobAttempts: int(env, 'JOB_ATTEMPTS', 5),
+    jobBackoffMs: int(env, 'JOB_BACKOFF_MS', 5_000),
+
     workerConcurrency: int(env, 'WORKER_CONCURRENCY', 10),
+    // Claim lease. Must exceed the worst-case judge time (container timeout +
+    // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
+    leaseSeconds: int(env, 'LEASE_SECONDS', 90),
     // Per-test-case limit enforced inside the sandbox by SIGALRM.
     testTimeLimitSeconds: int(env, 'TEST_TIME_LIMIT_SECONDS', 3),
     // Whole-container limit enforced by `timeout` around the driver.
