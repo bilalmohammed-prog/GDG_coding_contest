@@ -103,11 +103,11 @@ Dockerfile.judge
 - [x] Point `load_test.py` at `http://localhost:8080` (or the API port), with the URL from an env var or flag.
 
 **0.6 Tests and baseline**
-- [ ] Test runner (`vitest`):
+- [x] Test runner (`vitest`):
   - unit tests for scoring and `answersMatch`
   - one integration test that submits a known-correct and a known-wrong solution to the running stack and checks the verdicts
-- [ ] Run `load_test.py` against the local stack. **Record the baseline:** throughput, p50/p95 time to verdict, error count.
-- [ ] Update `Readme`: how to run locally.
+- [x] Run `load_test.py` against the local stack. **Record the baseline:** throughput, p50/p95 time to verdict, error count.
+- [x] Update `Readme`: how to run locally.
 
 ### Exit criteria
 - `docker compose up` runs the judge with no cloud accounts or keys.
@@ -151,7 +151,7 @@ Dockerfile.judge
 - [ ] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
-- [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop.
+- [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
 - [ ] Judge image pinned by digest (done in 0.4); record the digest in config.
 
 **1.5 Tests**
