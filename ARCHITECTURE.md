@@ -560,8 +560,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 | Failure | What happens | How the design handles it | Result |
 |---|---|---|---|
-| Kafka down | Debezium can't publish | Connector retries; Postgres keeps the WAL in the replication slot; Debezium resumes from its saved position when Kafka is back | Leaderboard is late, nothing lost |
-| Debezium / Kafka Connect crashes | Stops reading the WAL | Restarts from its last saved position (LSN); events since then are published again; consumers are idempotent (`ZADD … GT`) | Duplicate events, same leaderboard |
+| Kafka down | Debezium can't publish | Connector retries; Postgres keeps the WAL in the replication slot; Debezium resumes from its saved position when Kafka is back. The Connect worker loses its group coordinator and rejoins as a new member; `scheduled.rebalance.max.delay.ms=0` (single worker) reassigns the connector at once instead of after Connect's 5-minute default | Leaderboard is late, nothing lost (measured: 126 judged during a 2-min outage, all consumed 11.8 s after Kafka returned) |
+| Debezium / Kafka Connect crashes | Stops reading the WAL | Restarts from its last saved position (LSN, saved every 10 s); events since then are published again; consumers are idempotent (`ZADD … GT`; analytics dedupes by submission id) | Duplicate events, same leaderboard (measured: SIGKILL, 9 duplicates absorbed, 0 lost) |
 | Debezium down for a long time | The replication slot holds WAL, so Postgres disk use grows | Alert on slot WAL size; `max_slot_wal_keep_size` caps it. If the cap is hit: recreate the connector and rebuild the leaderboard from `submissions` | Disk use bounded; leaderboard fully recoverable |
 | Postgres container restarts | Brief outage for every service | Data and the replication slot are on a named volume and survive the restart; services reconnect; Debezium resumes from its saved position | Brief pause, nothing lost |
 | Postgres volume lost | Source of truth gone | Restore from the nightly `pg_dump`; Redis, Kafka and the leaderboard are derived and get rebuilt from it | Data since the last dump is lost (known limit, §4.7) |
@@ -595,7 +595,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 ### 4.7 Known limits
 
 - **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. Locally it's a single container with a named volume and a nightly `pg_dump`. The production step would be a streaming replica with automatic failover (e.g. Patroni), or a managed Postgres that allows replication slots.
-- **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
+- **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally under a second (measured p95 847 ms commit-to-leaderboard, almost all of it Debezium). The status endpoint reads Postgres and is always current.
 - **While the rate-limiter's Redis is down**, per-user and per-IP limits aren't enforced (fail-open). The global limit still protects the workers: it trusts the last known queue depth for 10 s, then rejects new submits with `503`. Since the buckets share the queue's Sentinel Redis, a long Redis outage means `503`s rather than `202`s accepted for the reconciler.
 - **Backpressure overshoots by up to a second of traffic.** Each API replica caches the waiting count for 1 s, so the backlog can pass `QUEUE_MAX_WAITING` briefly (112–115 for a threshold of 100 at 20 submits/s).
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.

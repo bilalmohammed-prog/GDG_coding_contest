@@ -15,6 +15,7 @@ config.storage.replication.factor=${STORAGE_REPLICATION_FACTOR:-1}
 offset.storage.replication.factor=${STORAGE_REPLICATION_FACTOR:-1}
 status.storage.replication.factor=${STORAGE_REPLICATION_FACTOR:-1}
 offset.flush.interval.ms=${OFFSET_FLUSH_INTERVAL_MS:-10000}
+scheduled.rebalance.max.delay.ms=${SCHEDULED_REBALANCE_MAX_DELAY_MS:-300000}
 key.converter=org.apache.kafka.connect.storage.StringConverter
 value.converter=org.apache.kafka.connect.json.JsonConverter
 value.converter.schemas.enable=false

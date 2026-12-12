@@ -8,7 +8,8 @@
 # Shows that judging continues while Kafka is down (DONE count keeps rising) and the
 # Debezium slot holds the WAL back, then starts Kafka and measures how long the
 # leaderboard and analytics consumers take to catch up (group lag 0, leaderboard ==
-# submissions). Finishes with events-check (nothing lost) and verify.
+# submissions). Catch-up = every event judged since the start has been consumed
+# (events-check); then rebuild --check.
 source "$(dirname "$0")/lib.sh"
 host_env
 
@@ -31,14 +32,14 @@ docker compose start kafka >/dev/null
 t_start=$(now)
 log "STARTED Kafka; $judged_during submissions were judged while it was down"
 
-# Catch-up: both consumer groups drained.
-for _ in $(seq 600); do
-  lb=$(group_lag leaderboard); an=$(group_lag analytics)
-  [ "$lb" = "0" ] && [ "$an" = "0" ] && break
+# Catch-up: every submission judged since the run started has reached the consumers
+# (consumer lag alone reads 0 while Connect hasn't produced the backlog yet).
+for _ in $(seq 120); do
+  [ "$(connector_state)" = "RUNNING RUNNING" ] && break
   sleep 1
 done
-log "CAUGHT UP: consumer lag leaderboard=$lb analytics=$an $(since "$t_start")s after Kafka started; slot holds $(slot_lag)"
-
-npx tsx scripts/events-check.ts --since "$started" --wait 120
+log "connector=$(connector_state) $(since "$t_start")s after Kafka started"
+npx tsx scripts/events-check.ts --since "$started" --wait 600
+log "CAUGHT UP $(since "$t_start")s after Kafka started; lag leaderboard=$(group_lag leaderboard) analytics=$(group_lag analytics); slot holds $(slot_lag)"
 npx tsx src/leaderboard/rebuild.ts --check || true
 log "run 'npm run verify' once the load test has finished"

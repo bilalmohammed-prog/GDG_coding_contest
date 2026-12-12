@@ -299,6 +299,10 @@ services:
       # events are published again. Producer acks=all + idempotence are set in the
       # entrypoint (§3.7).
       OFFSET_FLUSH_INTERVAL_MS: "10000"
+      # One worker: when it loses Kafka (or restarts) it rejoins as a new member, and
+      # Connect's default 5-minute grace period for a returning worker would hold the
+      # connector unassigned that long. With no other worker to wait for, reassign at once.
+      SCHEDULED_REBALANCE_MAX_DELAY_MS: "0"
       # The connector JSON says ${env:DEBEZIUM_DB_PASSWORD} (EnvVarConfigProvider); the
       # secret stays out of it.
       DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:-debezium}

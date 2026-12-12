@@ -30,12 +30,7 @@ for _ in $(seq 180); do
 done
 log "RESTARTED: connector=$(connector_state) $(since "$t_kill")s after the kill"
 
-for _ in $(seq 300); do
-  [ "$(group_lag leaderboard)" = "0" ] && [ "$(group_lag analytics)" = "0" ] && break
-  sleep 1
-done
-sleep 2
-log "DUPLICATES: analytics absorbed $(( $(dups) - dups_before )) duplicate event(s) from this restart"
-npx tsx scripts/events-check.ts --since "$started" --wait 120
+npx tsx scripts/events-check.ts --since "$started" --wait 600
+log "CAUGHT UP $(since "$t_kill")s after the kill; analytics absorbed $(( $(dups) - dups_before )) duplicate event(s) from this restart"
 npx tsx src/leaderboard/rebuild.ts --check || true
 log "run 'npm run verify' once the load test has finished"

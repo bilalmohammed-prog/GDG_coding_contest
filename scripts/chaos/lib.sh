@@ -42,7 +42,7 @@ group_lag() {
 
 connector_state() {
   curl -fsS "localhost:${CONNECT_HOST_PORT:-8083}/connectors/judge-outbox/status" 2>/dev/null \
-    | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d["connector"]["state"], *[t["state"] for t in d["tasks"]])' \
+    | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d["connector"]["state"], *[t["state"] for t in d["tasks"]])' 2>/dev/null \
     || echo "unreachable"
 }
 

@@ -51,7 +51,7 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap; deletes outbox events older than 7 days (start-up, then daily) |
 | `kafka` | `apache/kafka:4.3.2` | `127.0.0.1:9094` → `9094` (HOST listener) | Single KRaft broker, auto topic creation off. Containers use `kafka:9092`. Data in `judge_kafka-data` |
 | `kafka-init` | `apache/kafka:4.3.2` | none | One-shot: creates `submission.judged` (6 partitions, LogAppendTime, 7-day retention), exits 0 |
-| `kafka-connect` | `judge-kafka-connect` (built: `apache/kafka:4.3.2` + Debezium 3.7.1 Postgres plugin) | `127.0.0.1:8083` → `8083` | Kafka Connect + Debezium Postgres connector (`judge-outbox`): outbox → `submission.judged` |
+| `kafka-connect` | `judge-kafka-connect` (built from `infra/kafka-connect/Dockerfile`: `apache/kafka:4.3.2` + Debezium 3.7.1 Postgres plugin) | `127.0.0.1:8083` → `8083` | Kafka Connect + Debezium Postgres connector (`judge-outbox`): outbox → `submission.judged` |
 | `connect-register` | `curlimages/curl:8.17.0` | none | One-shot: `PUT`s `infra/kafka-connect/judge-outbox.json` (idempotent), exits 0 |
 | `leaderboard` | `judge-app` | none (3001 inside, reached through `nginx` at `/leaderboard`) | Kafka consumer (group `leaderboard`) → `leaderboard:{problemId}` sorted sets; live page + WebSocket |
 | `analytics` | `judge-app` | none | Kafka consumer (group `analytics`): verdicts per problem, duplicate-event counter |
@@ -195,6 +195,7 @@ Compose-only (picks the host ports):
 | `KAFKA_HOST_PORT` | `9094` | `9094` (host listener, also advertised to host clients) |
 | `CONNECT_HOST_PORT` | `8083` | `8083` (Kafka Connect REST) |
 | `DEBEZIUM_DB_PASSWORD` | `debezium` | must match the role's password in `migrations/0006_debezium.sql` |
+| `SCHEDULED_REBALANCE_MAX_DELAY_MS` | `0` in compose (Connect's own default 300000) | keep `0` with one Connect worker: otherwise the connector stays unassigned for 5 min after Kafka or Connect restarts |
 
 Host-side tools:
 
@@ -216,7 +217,8 @@ this machine's native Postgres, not the stack's.
 - Worker mounts:
   - `/var/run/docker.sock`: starts sandbox containers on the host's Docker daemon. The worker runs as `root` to use it.
   - `/tmp/judge-jobs:/tmp/judge-jobs`: same path on both sides, because the host daemon resolves the sandbox's `-v` paths on the host. Created as root on first start. Each job's folder is deleted afterwards.
-- Images: `judge-app` (`Dockerfile.app`: node:22-bookworm-slim pinned by digest, plus the Docker CLI), `contest-judge` (`Dockerfile.judge`: python:3.10-slim pinned by digest).
+- Nginx mounts `infra/nginx/nginx.conf` as a single file. Most editors save by replacing the file, and the running container keeps the old one, so `nginx -s reload` changes nothing. After editing it, run `docker compose up -d --no-deps --force-recreate nginx`.
+- Images: `judge-app` (`Dockerfile.app`: node:22-bookworm-slim pinned by digest, plus the Docker CLI), `contest-judge` (`Dockerfile.judge`: python:3.10-slim pinned by digest), `judge-kafka-connect` (`infra/kafka-connect/Dockerfile`: `apache/kafka:4.3.2` + the Debezium Postgres plugin, pinned by SHA-256).
 
 ## Running outside Docker (dev)
 
