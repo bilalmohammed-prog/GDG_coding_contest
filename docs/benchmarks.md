@@ -289,12 +289,28 @@ how many wait. Two clients sending 250 each reached 526 – 583 req/s each at th
 time. `load_test.py` now caps requests in flight at the pool size (an `asyncio`
 semaphore, polls included), and the same 500 submits run at **~800 – 880 req/s**.
 
-**2. Nginx, 3 replicas and the limiter cost nothing measurable on the submit path.** With
-the old client every setup was within 154 – 159 req/s; with the fixed client the
-unstalled runs were 804 – 882 req/s whatever the setup. (The limiter alone: p50 0.10 ms
-per submit, `bench:ratelimit`.)
+**2. Nginx, 3 replicas and the limiter cost about 5 – 10% at saturation.** With the old
+client every setup was within 154 – 159 req/s, but that client was the bottleneck, so
+those runs couldn't show a server-side difference. The fixed-client runs above are thin
+(one unstalled run for Phase 3's path), so the two paths were compared again on a
+throwaway queue (`scripts/bench-submit.sh`, n = 200 to stay below the stall, 3 runs each,
+no warm-up run, so run 1 is low in both):
 
-**3. Judging load slows the client, and so the measured rate.** Old client, Nginx + 3
+| Path, 200 submits at once | Runs (req/s) | p50 latency |
+|---|---|---|
+| Direct to 1 API, limiter off (Phase 2's path) | 719, 745, 776 | 137 – 158 ms |
+| Nginx + 3 APIs, limiter on (Phase 3's path) | 556, 662, 724; and 658, 745, 723 (E1, earlier) | 170 – 221 ms |
+
+The ranges overlap, but Phase 3's path is consistently a little slower: median ~690 vs
+745 req/s (run 3 vs run 3: 724 vs 776, −7%), and ~30 ms more p50 latency with 200 in
+flight. These runs don't separate the causes. Candidates: the Nginx hop, which opens a
+new TCP connection to a replica per request since the variable `proxy_pass` has no
+keepalive, and the limiter's Redis calls (p50 0.10 ms per submit sequentially, but Redis
+is single-threaded under 200 concurrent submits). Either way the submit path stays far
+above what judging can absorb (~300 verdicts/min = 5/s).
+
+**3. Judging load slows the client, and so the measured rate** (one set of runs, not
+repeated: it needed real judging alongside). Old client, Nginx + 3
 APIs, while workers judge a backlog: 136 – 142 req/s with 2 workers × 4 sandboxes (within
 the core limit), **63 – 65 req/s** with 4 × 10 (CPU pinned), against 158 with nothing
 judging. A CPU-bound client on the same machine loses CPU to the sandboxes. The 92 – 101
@@ -340,7 +356,7 @@ Three trials of each disruption, 9 health checks every 0.5 s (no submissions):
 Spread with the variable form: 200 / 198 / 202 over 600 requests; a 4th replica got its
 share at once. Killing one of 3 APIs during 150 submits: 150 × `202`, slowest request
 0.5 s (one connect timeout). The variable form is in use; it gives up keepalive to the
-replicas, which the submit-path runs above (S3–S5 vs S1–S2) show costs nothing visible.
+replicas, a candidate for part of the 5 – 10% submit-path cost measured above.
 
 ### Concurrency guard
 

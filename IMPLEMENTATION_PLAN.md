@@ -233,7 +233,7 @@ Dockerfile.judge
   - status-code breakdown (`202` / `429` / `503`); rejections are counted apart from errors and not polled
   - optionally, a k6 script for constant-arrival-rate tests: **skipped**, `--rate` covers it
 - [x] `scripts/rate-limit-burst.sh` (exit check and `DEMO.md` step 7) and `npm run bench:ratelimit` (limiter cost per request).
-- [x] Submit-path investigation: `load_test.py` was the bottleneck (one process, pool of 200: 500 at once = 158 req/s); it now caps requests in flight at the pool size (~800 – 880 req/s) and has `--submit-only`. `scripts/bench-submit.sh` + `bench-cleanup.ts` run submit-only benchmarks on a throwaway `bench-*` queue and clean up. Nginx, 3 APIs and the limiter cost nothing measurable. Open: occasional ~1.5 s stalls in bursts of 500 (recorded in `docs/benchmarks.md`; per-hop timing in Phase 5).
+- [x] Submit-path investigation: `load_test.py` was the bottleneck (one process, pool of 200: 500 at once = 158 req/s); it now caps requests in flight at the pool size (~800 – 880 req/s) and has `--submit-only`. `scripts/bench-submit.sh` + `bench-cleanup.ts` run submit-only benchmarks on a throwaway `bench-*` queue and clean up. Nginx + 3 APIs + the limiter cost ~5 – 10% submit throughput at saturation vs direct to one API (n = 200, 3 runs each; cause not separated). Open: occasional ~1.5 s stalls in bursts of 500 (recorded in `docs/benchmarks.md`; per-hop timing in Phase 5).
 - [x] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit. 211 → 282 → 291 verdicts/min; the CPU is the limit from 2 workers. At 4 workers, oversubscribed sandboxes flipped 10 near-limit verdicts (recorded in `docs/benchmarks.md`, `ARCHITECTURE.md` §4.7).
 
 ### Exit criteria
