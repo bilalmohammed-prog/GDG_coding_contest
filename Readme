@@ -17,36 +17,36 @@ benchmark, and persists the best result per contestant to Postgres.
 ## 1. How It Works
 
 ```
-Client → api (Express, :8080) → BullMQ queue (redis) → worker
-                                                          │  host Docker socket
-                                                          ▼
-                                            contest-judge sandbox (per submission)
-                                                          │
-                                                          ▼
-                                                postgres (submissions table)
+Client → api (Express, :8080) ──① save PENDING──► postgres (submission_log)
+            │                                         ▲   claim / commit_result
+            └──② enqueue { submissionId }──► BullMQ (redis) ──► worker
+                                                                  │  host Docker socket
+                                                                  ▼
+                                                    contest-judge sandbox (per submission)
 ```
 
-1. **Submit** — `POST /api/submit` validates the payload, checks the `problemId` exists
-   in the in-process `PROBLEM_REGISTRY`, and pushes a job (`code`, `language`,
-   `problemId`, `user_id`) onto a BullMQ queue (`code-submissions`) backed by Redis. The API never runs contestant code itself — it only enqueues and returns a
-   `submissionId` immediately (`status: "QUEUED"`).
-2. **Poll** — `GET /api/submission/:id` reports BullMQ job state (`waiting` /
-   `active` / `completed` / `failed`) plus the judge's return value once available.
-3. **Judge** — the BullMQ worker (`src/worker/worker.ts`, `WORKER_CONCURRENCY` jobs at
-   once, default `10`) pulls jobs off the queue. For each job:
-   - Wraps the contestant's function in a generated `driver.py` that loads
-     `tests.json`, calls the contestant's entry function per test case, and measures
-     **CPU instruction count** via `sys.settrace(..., f_trace_opcodes=True)` scoped to
-     the call and everything it invokes.
-   - Runs the driver in a locked-down, single-use Docker container (`contest-judge`,
-     built from `Dockerfile.judge`) via `execFile('docker', [...])` — one container per
-     *submission* (not per test case), with all test cases executed in-process inside
-     it.
-   - Parses the container's JSON stdout into per-test results and computes a score.
-4. **Persist** — if the submission scores above `0`, the worker compares it against the
-   contestant's existing best (`(user_id, problem_id)` is the upsert key) and only
-   overwrites the row if the new attempt is strictly better (higher score, or equal
-   score with a lower instruction count — i.e. a more efficient solution).
+Postgres is the source of truth; the queue only carries submission ids.
+
+1. **Submit** — `POST /api/submit` validates the payload (`Idempotency-Key` header, code
+   length, known `problemId`), **saves** the submission to `submission_log` as `PENDING`,
+   then enqueues a BullMQ job carrying only `{ submissionId }` (`jobId` = the id) and
+   returns `202`. A retry with the same key returns the same `submissionId`. If Redis is
+   down the row is already saved and the API still returns `202`.
+2. **Poll** — `GET /api/submission/:id` reads `submission_log`: `PENDING` / `RUNNING` /
+   `DONE` / `FAILED`, plus the verdict, score and error.
+3. **Claim** — the worker (`src/worker/worker.ts`, `WORKER_CONCURRENCY` jobs at once) calls
+   `claim_submission`, which moves the row to `RUNNING` with a lease (`LEASE_SECONDS`).
+   An already `DONE` row is skipped; a row leased by another worker is retried when that
+   lease expires.
+4. **Judge** — `judge.ts` wraps the contestant's function in a generated `driver.py` that
+   counts **opcodes** with `sys.settrace(..., f_trace_opcodes=True)` and enforces CPU-time
+   limits, then runs it in a locked-down, single-use Docker container (one per submission,
+   all tests in-process). The contestant's failures are verdicts; Docker, disk or database
+   failures are `InfraError`s: the lease is released and BullMQ retries.
+5. **Commit** — `commit_result` marks the row `DONE` (only the first commit wins),
+   max-merges the best score into `submissions` (higher score, or equal score with fewer
+   instructions), and writes a `submission.judged` event to `event_outbox`, all in one
+   transaction. If retries run out, the row ends `FAILED` with verdict `SYSTEM_ERROR`.
 
 ### Sandbox constraints (per container)
 
@@ -100,11 +100,12 @@ Client → api (Express, :8080) → BullMQ queue (redis) → worker
 | Missing result for a test index (driver died mid-run) | Treated as a failure for that specific test only; remaining tests still evaluated |
 | Unsupported language | Rejected before a container is even spawned (`Unsupported language: ${language}`) |
 | Unknown `problemId` | Rejected at the API layer (`400`) before hitting the queue |
-| Process preemption / worker crash mid-job | BullMQ persists job state in Redis independently of the worker process; PM2 auto-restarts crashed worker processes; in-flight jobs are re-claimed rather than silently lost |
-| Concurrent submissions from the same user | Each job is independent; only the best-scoring result is upserted, so out-of-order completion of two submissions from the same user can't overwrite a better score with a worse one |
+| Process preemption / worker crash mid-job | The row stays `RUNNING` with a lease; BullMQ stall detection re-queues the job, and the next worker claims it once the lease expires. A second run can't double-commit: `commit_result` only commits once |
+| Concurrent submissions from the same user | `commit_result` max-merges inside one transaction, so the best score is right whatever order results arrive in (tested with 50 concurrent commits) |
 | Zero-score submissions | Explicitly **not** inserted into `submissions` — a broken/failed submission never creates or clobbers a leaderboard row |
-| Race between `state=completed` and BullMQ persisting `returnvalue` | `/api/submission/:id` re-fetches the job once if it observes `completed` with no `returnvalue` yet, instead of returning a premature null result |
-| High concurrency load | 4 worker processes × 5 concurrency each = up to 20 simultaneous Docker executions; validated with `load_test.py` (100 concurrent submissions, see §5) |
+| Client retries a submit | Same `Idempotency-Key` returns the same submission; it is judged once |
+| Docker daemon, disk or database failure | `InfraError`: lease released, BullMQ retries with backoff; after the last attempt the row is `FAILED` / `SYSTEM_ERROR`, never a fake `RUNTIME_ERROR` |
+| High concurrency load | One worker × `WORKER_CONCURRENCY` (default 10) Docker executions; validated with `load_test.py` (500 concurrent submissions) and `npm run verify` (`docs/benchmarks.md`) |
 
 ---
 
