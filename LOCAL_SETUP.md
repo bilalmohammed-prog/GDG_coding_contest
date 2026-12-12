@@ -17,6 +17,10 @@ curl localhost:8080/healthz           # {"ok":true}
 npm run test:unit
 DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run test:integration
 
+# after a load run: correctness checks (exit 1 on failure); DB statement cost
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run verify
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run bench:db
+
 docker compose down                   # stop, keep data
 docker compose down -v                # stop AND delete Postgres/Redis data
 ```

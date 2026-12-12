@@ -155,15 +155,15 @@ Dockerfile.judge
 - [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**
-- [ ] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
-- [ ] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
-- [ ] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
-- [ ] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
+- [x] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
+- [x] **Duplicate test:** call `commit_result` twice for one submission. Expect `true` then `false`, one outbox row, and an unchanged best score.
+- [x] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
+- [x] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
 - [x] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
 
 **1.6 Verification tooling** (§8)
-- [ ] `scripts/verify.ts` v1 (`npm run verify`): no non-terminal rows, every best score equals the maximum recomputed from `DONE` rows, exactly one outbox row per `DONE` row and none otherwise.
-- [ ] `scripts/bench-db.ts`: p50/p95 of the `submission_log` insert and of `commit_result`, idle and under load.
+- [x] `scripts/verify.ts` v1 (`npm run verify`): no non-terminal rows, every best score equals the maximum recomputed from `DONE` rows, exactly one outbox row per `DONE` row and none otherwise.
+- [x] `scripts/bench-db.ts`: p50/p95 of the `submission_log` insert and of `commit_result`, idle and under load.
 
 ### Exit criteria
 - All tests above pass.

@@ -14,7 +14,9 @@
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
-    "diagram": "mmdc -i docs/architecture.mmd -o docs/architecture.png"
+    "diagram": "mmdc -i docs/architecture.mmd -o docs/architecture.png",
+    "verify": "tsx scripts/verify.ts",
+    "bench:db": "tsx scripts/bench-db.ts"
   },
   "keywords": [],
   "author": "",

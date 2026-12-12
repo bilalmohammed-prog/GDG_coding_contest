@@ -6,10 +6,22 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { db } from '../../src/shared/db.js';
 
-afterAll(() => db.end());
-
 const PROBLEM = 'top-k-frequent';
-const newUser = () => randomInt(1_000_000, 2_000_000_000);
+// These tests leave rows RUNNING or FAILED on purpose; remove them afterwards so
+// `npm run verify` on the same database only sees real traffic.
+const users: number[] = [];
+const newUser = () => {
+  const id = randomInt(1_000_000, 2_000_000_000);
+  users.push(id);
+  return id;
+};
+
+afterAll(async () => {
+  await db.query('DELETE FROM event_outbox WHERE aggregateid = ANY($1::text[])', [users.map(String)]);
+  await db.query('DELETE FROM submissions WHERE user_id = ANY($1::bigint[])', [users]);
+  await db.query('DELETE FROM submission_log WHERE user_id = ANY($1::bigint[])', [users]);
+  await db.end();
+});
 
 async function insertSubmission(userId: number): Promise<string> {
   const { rows } = await db.query<{ id: string }>(
