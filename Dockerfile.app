@@ -1,0 +1,28 @@
+# One Node image for every service (api, worker, migrate, and later the
+# reconciler and leaderboard); compose picks the command.
+
+# node:22-bookworm-slim, multi-arch index digest as of 2026-12-12.
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS base
+WORKDIR /app
+# Dev-only diagram tooling pulls in puppeteer; never download Chromium in images.
+ENV PUPPETEER_SKIP_DOWNLOAD=1
+
+FROM base AS build
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json tsconfig.build.json ./
+COPY src ./src
+COPY scripts ./scripts
+RUN npm run build
+
+FROM base AS runtime
+ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+# Docker CLI only (no daemon): the worker starts sandboxes through the host's
+# socket, mounted at /var/run/docker.sock.
+COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=build /app/dist ./dist
+COPY migrations ./migrations
+USER node
+CMD ["node", "dist/src/api/server.js"]

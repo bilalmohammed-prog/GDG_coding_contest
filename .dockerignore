@@ -1,0 +1,14 @@
+.git
+.venv
+.env*
+node_modules
+dist
+tmp
+__pycache__
+docs
+tests
+load_test.py
+*.md
+Readme
+Notes.txt
+.claude
