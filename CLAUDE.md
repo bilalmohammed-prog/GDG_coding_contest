@@ -63,6 +63,8 @@ python load_test.py                                  # load test
 
 ## Gotchas
 
+- **Host ports 5432/6379 may be taken** (they are on the main dev machine: native Postgres and Redis). Then `export POSTGRES_HOST_PORT=5433 REDIS_HOST_PORT=6380` in every shell before any `docker compose up` (forgetting it breaks the running stack), and run host-side tests with `DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge` (without it they silently hit the native Postgres). Details in `LOCAL_SETUP.md`.
+
 - **Docker socket paths.** Workers start sandboxes through the host's Docker socket, so `-v` paths are resolved on the **host**. The job directory must be mounted at the same absolute path on host and container (`JOB_DIR`, e.g. `/tmp/judge-jobs`).
 - **Advisory locks need a dedicated connection.** The reconciler holds its lock on its own `pg.Client`, not a pooled connection.
 - **BullMQ `jobId` dedup.** Re-adding a job whose id still exists (even `completed`/`failed`) is silently ignored. Remove the old job first.
