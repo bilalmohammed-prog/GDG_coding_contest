@@ -18,11 +18,16 @@ export type RedisRole =
   | 'blocking'
   // API and reconciler: fail a command after one retry, so a Redis outage surfaces as
   // an error the caller handles (the row is in Postgres; the reconciler retries).
-  | 'command';
+  | 'command'
+  // Rate-limit buckets: give up after RATE_LIMIT_TIMEOUT_MS, and fail at once while
+  // disconnected (no offline queue), so a down or frozen Redis delays a request by at
+  // most the timeout before the limiter fails open (ARCHITECTURE.md §3.3).
+  | 'limiter';
 
 export function redisOptions(role: RedisRole, cfg: Config = config): Options {
   const common: Options = {
     maxRetriesPerRequest: role === 'blocking' ? null : 1,
+    ...(role === 'limiter' ? { commandTimeout: cfg.rateLimitTimeoutMs, enableOfflineQueue: false } : {}),
     // A client still talking to a demoted primary gets READONLY on writes: reconnect,
     // which asks Sentinel for the new primary.
     reconnectOnError: (err) => err.message.startsWith('READONLY'),

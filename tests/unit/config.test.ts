@@ -71,4 +71,16 @@ describe('loadConfig: Phase 3 settings', () => {
     expect(loadConfig({}).trustProxy).toBe(0);
     expect(loadConfig({ TRUST_PROXY: '1' }).trustProxy).toBe(1);
   });
+
+  it('rate-limit defaults follow ARCHITECTURE.md §3.3', () => {
+    const c = loadConfig({});
+    expect([c.rateLimitUserPerMin, c.rateLimitUserBurst]).toEqual([5, 3]);
+    expect([c.rateLimitIpPerMin, c.rateLimitIpBurst]).toEqual([30, 30]);
+    expect(c.queueMaxWaiting).toBe(1000);
+    expect(c.queueDepthCacheMs).toBe(1000);
+  });
+
+  it('trusts a stale queue depth for longer than a Sentinel failover (~6 s)', () => {
+    expect(loadConfig({}).queueDepthStaleMs).toBeGreaterThan(6_000);
+  });
 });

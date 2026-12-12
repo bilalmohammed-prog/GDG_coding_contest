@@ -119,6 +119,12 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `REDIS_SENTINEL_NAME` | `judge-primary` | `judge-primary` | Sentinel master name |
 | `ENQUEUE_TIMEOUT_MS` | `2000` | | Longest the API waits for an enqueue; after that it answers `202` anyway (the reconciler re-queues) |
 | `TRUST_PROXY` | `0` | `1` (api) | Proxy hops Express trusts for the client address (`X-Forwarded-For` from Nginx) |
+| `RATE_LIMIT_USER_PER_MIN` / `RATE_LIMIT_USER_BURST` | `5` / `3` | `${…:-5}` / `${…:-3}` (api) | Per-user token bucket on `POST /api/submit` (refill per minute / bucket size). `0` per minute turns it off |
+| `RATE_LIMIT_IP_PER_MIN` / `RATE_LIMIT_IP_BURST` | `30` / `30` | `${…:-30}` (api) | Per-IP bucket. **Load tests send everything from one IP: raise both** (e.g. `100000`) |
+| `RATE_LIMIT_TIMEOUT_MS` | `100` | | Limiter Redis calls give up after this and fail open |
+| `QUEUE_MAX_WAITING` | `1000` | `${QUEUE_MAX_WAITING:-1000}` (api) | Global backpressure: `503` while BullMQ's waiting count is at or above it. `0` turns it off |
+| `QUEUE_DEPTH_CACHE_MS` / `QUEUE_DEPTH_STALE_MS` | `1000` / `10000` | | Waiting count read at most once per cache period; trusted for the stale period while Redis is unreachable, then fail closed |
+| `BACKPRESSURE_RETRY_AFTER_SECONDS` | `5` | | `Retry-After` on backpressure `503`s |
 | `FAULT_SKIP_ENQUEUE` | `0` | `${FAULT_SKIP_ENQUEUE:-0}` (api) | **Dev/test only.** Fraction (0–1) of submits whose enqueue the API skips, to exercise the reconciler |
 | `RECONCILER_INTERVAL_SECONDS` | `30` | `${…:-30}` | Time between reconciler passes |
 | `RECONCILER_PENDING_AGE_SECONDS` | `120` | `${…:-120}` | A `PENDING` row unchanged this long is checked against BullMQ |

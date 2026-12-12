@@ -48,14 +48,13 @@ flowchart TB
     NG["Nginx load balancer<br/><i>clients enter here</i>"] --> API["API servers ×N<br/>(stateless)"]
     REC["Reconciler<br/><i>background job</i>"]
 
-    RL[("Redis<br/>rate-limit buckets")]
     PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
-    Q[("Redis + Sentinel<br/>BullMQ queue")]
+    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets")]
 
-    API -- "① rate limit" --> RL
+    API -- "① rate limit" --> Q
     API -- "② save PENDING" --> PG
     API -- "③ enqueue" --> Q
-    REC -. "⑨ query stuck rows<br/>(older than lease + grace)" .-> PG
+    REC -. "⑨ query stale rows<br/>(old PENDING, lease + grace expired)" .-> PG
     REC -. "re-enqueue" .-> Q
 
     Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
@@ -73,7 +72,7 @@ flowchart TB
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
     class NG,API entry
-    class RL,PG,Q,LBZ store
+    class PG,Q,LBZ store
     class W,REC,DBZ proc
     class K,LS,AN,V events
 ```
@@ -121,6 +120,7 @@ The numbers match the diagram.
 **As built (`infra/nginx/nginx.conf`):**
 - `server api:3000 resolve` with Docker's DNS (`valid=5s`): Nginx re-resolves the replica list, so `--scale api=N` and restarted containers need no reload.
 - Health checks are **passive** (`max_fails=1 fail_timeout=5s`); active checks are an Nginx Plus feature.
+- After a moment when `api` resolved to nothing (all replicas recreated at once during a rebuild), Nginx kept the old addresses for up to ~30 s: one replica served all traffic, with no failed requests. A normal recreate converged in under 1 s with no errors.
 - `proxy_next_upstream error timeout non_idempotent`: when a replica dies, the request, `POST /api/submit` included, is resent to another one. Resending a POST is safe only because submits carry an `Idempotency-Key` (§3.2): if the dead replica had already saved the row, the resend returns the same `submissionId`. Measured: killing one of 3 replicas during 150 submits gave 150 × `202`.
 - The API sets `X-Served-By: <hostname>` and trusts one proxy hop (`TRUST_PROXY=1`) for the client address used by the per-IP limit.
 
@@ -140,7 +140,9 @@ The numbers match the diagram.
 ---
 
 ### 3.3 Distributed rate limiter (Redis + Lua token bucket)
-**What:** A token bucket per key, stored in Redis and updated by one Lua script so the check and the token deduction happen atomically.
+**What:** A token bucket per key, stored in Redis and updated by one Lua script (`src/api/rateLimit.lua`) so the check and the token deduction happen atomically. It guards `POST /api/submit` only: status polls are cheap reads and a client polls many submissions at once.
+
+**Where the buckets live:** in the same Sentinel-managed Redis as the queue, under `rl:*` keys, on a connection of their own with a `RATE_LIMIT_TIMEOUT_MS` (100 ms) command timeout and no offline queue. Bucket state is disposable (a lost bucket just starts full again), so a separate Redis would add a container without solving a real problem. The timeout matters more than the separation: without it, a frozen Redis would hang every submit instead of failing open.
 
 **Why distributed:** With 3 API replicas, a per-process limiter lets each user through at **3× the intended rate**. The counters have to live in shared storage, and the check has to be atomic so two replicas can't both spend the user's last token.
 
@@ -150,14 +152,16 @@ The numbers match the diagram.
 |---|---|---|
 | `rl:user:{user_id}` | 5 submissions/min, burst 3 | Fairness between contestants |
 | `rl:ip:{ip}` | 30 requests/min | Stops one client from faking many user IDs |
-| Global, tied to queue depth | Reject when waiting > threshold | **Backpressure:** return `429`/`503` with `Retry-After` instead of an unbounded backlog |
+| Global, tied to queue depth | `503` while waiting ≥ `QUEUE_MAX_WAITING` (1000) | **Backpressure:** reject with `Retry-After` instead of an unbounded backlog |
+
+Layers run in the order global → IP → user, so a request rejected by one layer spends no token in the next. Per-user and per-IP rejections are `429`; backpressure is `503` (the server is overloaded, not the client misbehaving). The waiting count (`getWaitingCount()`) is read at most once per second (`QUEUE_DEPTH_CACHE_MS`) and shared between concurrent requests. The bucket script uses Redis's clock (`TIME`), so clock skew between API replicas doesn't matter; it is loaded with `SCRIPT LOAD` and called with `EVALSHA`, reloading on `NOSCRIPT` (a freshly promoted primary may not have it). Behind Nginx the client address comes from `X-Forwarded-For` (Express `trust proxy` = 1 hop).
 
 **Algorithm choice:**
 - **Fixed window:** simple, but allows 2× bursts at the window boundary. Rejected.
 - **Sliding-window log:** exact, but stores one entry per request, so memory grows with traffic. Rejected.
 - **Token bucket:** O(1) memory per key, allows bounded bursts, one atomic Lua call. **Chosen.**
 
-**Failure mode:** If Redis is unreachable, per-user limits **fail open**: a contest shouldn't stop because the limiter is down. The global backpressure limit **fails closed**, to protect the workers.
+**Failure mode:** If Redis is unreachable, per-user and per-IP limits **fail open** within 100 ms: a contest shouldn't stop because the limiter is down. The global backpressure limit **fails closed**, to protect the workers, but not instantly: it keeps using the last known queue depth for `QUEUE_DEPTH_STALE_MS` (10 s), longer than a Sentinel failover (~6 s measured in Phase 2), and only then rejects with `503`. Without that window, every failover would turn submits into `503`s and undo §4.1's "Redis down at submit → still `202`" for short outages; a long outage still fails closed.
 
 **Response headers:** `X-RateLimit-Remaining` and `Retry-After`.
 
@@ -492,9 +496,10 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Client times out and retries a submit the server already accepted | Second identical request | `unique (user_id, idempotency_key)`: the insert is a no-op and returns the original `submissionId` | One submission, not two |
 | API crashes before saving to Postgres | Client gets an error | Client retries with the same idempotency key | Accepted on retry |
 | API crashes after saving (②) but before enqueueing (③) | Row is `PENDING`, no job exists | Reconciler finds the stale `PENDING` row and enqueues it | Judged, a couple of minutes late |
-| Redis (queue) down at submit | Enqueue fails or hangs | The API's queue connection fails a command after one retry, and the API waits at most `ENQUEUE_TIMEOUT_MS` (2 s) for the enqueue. The row is already saved, so it still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
+| Redis (queue) down at submit, briefly (< 10 s) | Enqueue fails or hangs | The API's queue connection fails a command after one retry, and the API waits at most `ENQUEUE_TIMEOUT_MS` (2 s) for the enqueue. The row is already saved, so it still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
 | Postgres down at submit | Can't save the row | API returns `503`; client retries with the same idempotency key | Nothing accepted that could be lost |
-| Rate-limiter Redis down | Can't read buckets | Per-user limits fail open; the global backpressure limit fails closed | Contest keeps running; workers stay protected |
+| Rate-limiter Redis down (same Sentinel Redis as the queue) | Can't read buckets or the queue depth | Per-user and per-IP limits fail open after at most 100 ms. The global limit uses the last known depth for 10 s (covers a failover), then fails closed with `503` | Short outage: still `202`. Long outage: `503` + `Retry-After`; nothing accepted that could be lost |
+| Queue backlog above `QUEUE_MAX_WAITING` | Workers can't keep up | Global layer answers `503` + `Retry-After` | Backlog stays bounded; clients retry with the same idempotency key |
 | One user spams | Their token bucket is empty | `429` + `Retry-After` | Other contestants unaffected |
 | Huge payload | Oversized body | `express.json` limit + code-length check → `413`/`400` | Rejected before touching storage |
 

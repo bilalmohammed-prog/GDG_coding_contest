@@ -138,6 +138,13 @@ services:
       FAULT_SKIP_ENQUEUE: ${FAULT_SKIP_ENQUEUE:-0}
       # Behind Nginx: trust one proxy hop for the client address (rate limiting).
       TRUST_PROXY: "1"
+      # Rate limiter and backpressure (ARCHITECTURE.md §3.3). Load tests raise the IP
+      # limit: all their requests come from one address.
+      RATE_LIMIT_USER_PER_MIN: ${RATE_LIMIT_USER_PER_MIN:-5}
+      RATE_LIMIT_USER_BURST: ${RATE_LIMIT_USER_BURST:-3}
+      RATE_LIMIT_IP_PER_MIN: ${RATE_LIMIT_IP_PER_MIN:-30}
+      RATE_LIMIT_IP_BURST: ${RATE_LIMIT_IP_BURST:-30}
+      QUEUE_MAX_WAITING: ${QUEUE_MAX_WAITING:-1000}
     # No host port: replicas are reached through nginx (`--scale api=N`).
     depends_on:
       migrate: { condition: service_completed_successfully }

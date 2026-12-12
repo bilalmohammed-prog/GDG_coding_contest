@@ -6,11 +6,22 @@ import type { NextFunction, Request, Response } from 'express';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import { createSubmissionQueue, enqueueSubmission } from '../shared/queue.js';
-import { describeRedis } from '../shared/redis.js';
+import { createRedis, describeRedis } from '../shared/redis.js';
+import { createRateLimiter, loadRateLimitScript } from './rateLimit.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 
 export const app = express();
 const queue = createSubmissionQueue();
+const limiterRedis = createRedis('limiter');
+// Best effort: takeToken loads the script itself on NOSCRIPT.
+limiterRedis.once('ready', () => {
+  loadRateLimitScript(limiterRedis).catch((err: Error) => console.error(`[api] SCRIPT LOAD failed: ${err.message}`));
+});
+const rateLimit = createRateLimiter({
+  redis: limiterRedis,
+  waitingCount: () => queue.getWaitingCount(),
+  cfg: config,
+});
 
 if (config.faultSkipEnqueue > 0) {
   console.warn(`[api] FAULT INJECTION ON: skipping ${config.faultSkipEnqueue * 100}% of enqueues (FAULT_SKIP_ENQUEUE). Dev/test only.`);
@@ -44,7 +55,7 @@ const SUPPORTED_LANGUAGES = new Set(['python']);
 
 type SubmitBody = { code?: unknown; language?: unknown; problemId?: unknown; user_id?: unknown };
 
-app.post('/api/submit', async (req, res) => {
+app.post('/api/submit', rateLimit, async (req, res) => {
   const idempotencyKey = req.get('Idempotency-Key');
   if (!idempotencyKey || idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
     return res.status(400).json({ error: `Idempotency-Key header required (1-${MAX_IDEMPOTENCY_KEY_LENGTH} chars)` });
@@ -161,6 +172,7 @@ async function shutdown(signal: string) {
   console.log(`[api] ${signal} received, closing`);
   server.close();
   await queue.close();
+  limiterRedis.disconnect();
   await db.end();
   process.exit(0);
 }

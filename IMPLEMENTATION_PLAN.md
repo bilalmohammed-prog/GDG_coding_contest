@@ -217,13 +217,13 @@ Dockerfile.judge
 - [x] Worker ID gets a random part at start-up (`hostname:pid:random`). Carried over from Phase 2: in a container the pid is always 1 and a restarted container keeps its hostname, so a restarted worker was named like the dead one.
 
 **3.2 Distributed rate limiter** (§3.3)
-- [ ] `src/api/rateLimit.lua`: token bucket (`HMGET` tokens/timestamp, refill, take, `HSET` + `PEXPIRE`), loaded once with `SCRIPT LOAD` / `EVALSHA`.
-- [ ] Express middleware with three layers:
+- [x] `src/api/rateLimit.lua`: token bucket (`HMGET` tokens/timestamp, refill, take, `HSET` + `PEXPIRE`), loaded once with `SCRIPT LOAD` / `EVALSHA` (reload on `NOSCRIPT` after a failover). Uses Redis `TIME`, so API clock skew doesn't matter.
+- [x] Express middleware with three layers (`src/api/rateLimit.ts`, on `POST /api/submit` only):
   - per user
   - per IP
   - global backpressure from queue depth (`getWaitingCount()`, cached for 1 s, so you don't run a Redis call per request)
-- [ ] Fail open for the per-user and per-IP layers, fail closed for the global one. Send `Retry-After` and `X-RateLimit-Remaining` headers.
-- [ ] Unit tests for the Lua script against a real Redis: burst, refill, two concurrent callers taking the last token.
+- [x] Fail open for the per-user and per-IP layers, fail closed for the global one. Send `Retry-After` and `X-RateLimit-Remaining` headers. Decided while planning: the global layer keeps the last known depth for 10 s (longer than a Sentinel failover) before failing closed, so short Redis outages keep §4.1's `202`; buckets share the Sentinel Redis (`rl:*`) on a 100 ms-timeout connection (`ARCHITECTURE.md` §3.3, diagram updated).
+- [x] Tests against a real Redis (`tests/integration/rateLimit.test.ts`): burst, refill, cap, TTL, 100 concurrent callers over 5 connections taking exactly `capacity` tokens, `NOSCRIPT` reload; middleware: per-user and per-IP `429` with headers, `503` backpressure spending no tokens, fail open on an unreachable Redis, fail closed after the stale window. `tests/unit/rateLimit.test.ts`: depth cache, single-flight, stale window, timeout.
 
 **3.3 Load testing at scale**
 - [ ] `load_test.py`:

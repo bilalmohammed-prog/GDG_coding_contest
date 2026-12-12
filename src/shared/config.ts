@@ -70,6 +70,27 @@ export function loadConfig(env: Env = process.env) {
     // prove the reconciler recovers them. Must be 0 in production.
     faultSkipEnqueue: fraction(env, 'FAULT_SKIP_ENQUEUE', 0),
 
+    // Distributed rate limiter on POST /api/submit (ARCHITECTURE.md §3.3). Token
+    // buckets in Redis: `*_PER_MIN` is the refill rate, `*_BURST` the bucket size.
+    // A per-minute rate of 0 turns that layer off. Load tests send every request from
+    // one IP, so they raise RATE_LIMIT_IP_PER_MIN / RATE_LIMIT_IP_BURST.
+    rateLimitUserPerMin: int(env, 'RATE_LIMIT_USER_PER_MIN', 5),
+    rateLimitUserBurst: int(env, 'RATE_LIMIT_USER_BURST', 3),
+    rateLimitIpPerMin: int(env, 'RATE_LIMIT_IP_PER_MIN', 30),
+    rateLimitIpBurst: int(env, 'RATE_LIMIT_IP_BURST', 30),
+    // Longest a limiter Redis call (or the queue-depth read) may take before failing
+    // open (buckets) or counting as a failed read (depth).
+    rateLimitTimeoutMs: int(env, 'RATE_LIMIT_TIMEOUT_MS', 100),
+    // Global backpressure: new submits get 503 while the BullMQ waiting count is at or
+    // above this. 0 turns it off.
+    queueMaxWaiting: int(env, 'QUEUE_MAX_WAITING', 1000),
+    // The waiting count is read at most this often, not per request.
+    queueDepthCacheMs: int(env, 'QUEUE_DEPTH_CACHE_MS', 1000),
+    // If Redis can't be read, the last known count is trusted for this long (longer than
+    // a Sentinel failover, ~6 s), then the global layer fails closed.
+    queueDepthStaleMs: int(env, 'QUEUE_DEPTH_STALE_MS', 10_000),
+    backpressureRetryAfterSeconds: int(env, 'BACKPRESSURE_RETRY_AFTER_SECONDS', 5),
+
     workerConcurrency: int(env, 'WORKER_CONCURRENCY', 10),
     // Claim lease. Must exceed the worst-case judge time (container timeout +
     // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
