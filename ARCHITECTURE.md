@@ -277,7 +277,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
    - `CLAIMED` → judge it.
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
-   - `RUNNING` (someone else's live lease) → throw a `LeaseHeld` error, so BullMQ retries with backoff. By the next attempt the holder has either finished (`DONE`) or its lease has expired (claimable).
+   - `RUNNING` (someone else's live lease) → `LeaseHeld`: the worker moves the job to BullMQ's delayed set until `lease_until` + 1 s. By then the holder has either finished (`DONE`) or its lease has expired (claimable). This uses no retry attempt: plain exponential backoff (5 + 10 + 20 + 40 = 75 s) would end before a 90 s lease and spend attempts meant for infrastructure errors, marking a healthy submission `FAILED`. Clock skew between a worker and Postgres only shifts when the retry happens; the claim itself decides with Postgres `now()`.
 
    **Lease holder:** `worker_id` is `hostname:pid`, so leases taken by different worker processes on one machine are told apart.
 
@@ -503,7 +503,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 | Failure | What happens | How the design handles it | Result |
 |---|---|---|---|
-| Worker crashes mid-judge | Job lock expires; row is `RUNNING` with a lease | BullMQ stall detection re-queues the job. The next worker gets `LeaseHeld` until the 90 s lease expires, then claims it | Judged once more; no duplicate result |
+| Worker crashes mid-judge | Job lock expires; row is `RUNNING` with a lease | BullMQ stall detection re-queues the job. The next worker sees `LeaseHeld` and delays the job until the 90 s lease expires (using no retry attempt), then claims it | Judged once more; no duplicate result |
 | Job is just slow (not stuck) | Still running inside the time limit | Lease (90 s) exceeds the max judge time; reconciler waits for lease expiry + 30 s and skips active jobs | No re-queue, no duplicate run |
 | Two workers end up judging the same submission (false stall detection, or a "zombie" worker cut off from Redis keeps running) | Both reach `commit_result` | Conditional `UPDATE … WHERE status <> 'DONE'`: the first commit wins; the second changes nothing and emits no event | One result, one event |
 | Worker crashes after committing but before acking the BullMQ job | Job re-runs | `claim_submission` returns `DONE`, so the worker completes the job without judging | No re-judge, no duplicate event |

@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process';
 import os from 'node:os';
 import util from 'node:util';
-import { UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
 import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
 import { config } from '../shared/config.js';
@@ -135,9 +135,27 @@ async function processSubmission(id: string): Promise<ProcessResult> {
   }
 }
 
+// Another worker's live lease: wait until it expires instead of retrying with
+// backoff. Moving the job to delayed uses no attempt (attempts are for infra
+// errors), and retries exactly when a takeover becomes possible: by then the holder
+// has committed (claim returns DONE) or died (claim succeeds).
+const LEASE_RETRY_SLACK_MS = 1_000;
+
+async function processJob(job: Job<SubmissionJob>, token?: string): Promise<ProcessResult> {
+  try {
+    return await processSubmission(job.data.submissionId);
+  } catch (err) {
+    if (!(err instanceof LeaseHeld)) throw err;
+    const retryAt = (err.leaseUntil?.getTime() ?? Date.now() + config.jobBackoffMs) + LEASE_RETRY_SLACK_MS;
+    console.log(`[worker] ${job.data.submissionId} leased elsewhere, retrying at ${new Date(retryAt).toISOString()}`);
+    await job.moveToDelayed(retryAt, token);
+    throw new DelayedError();
+  }
+}
+
 export const worker = new Worker<SubmissionJob, ProcessResult>(
   config.queueName,
-  (job: Job<SubmissionJob>) => processSubmission(job.data.submissionId),
+  processJob,
   {
     connection: redisConnection,
     concurrency: config.workerConcurrency,
