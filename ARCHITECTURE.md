@@ -332,13 +332,17 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
 4. **Deterministic judging across nodes.**
    - Scores are opcode counts (`sys.settrace`), so they don't depend on hardware.
-   - Time limits use **CPU time** rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts. All tests run in one process, so the driver:
+   - Time limits use **CPU time** rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts from time-slicing or queueing. All tests run in one process, so the driver:
      - **judges** each test by its measured CPU time (`ru_utime + ru_stime` from `getrusage` around the call) against the exact limit (`TEST_CPU_LIMIT_MS`, default 1.5 s: what the old 3 s wall-clock limit gave at `--cpus=0.5` on an idle machine);
      - **stops** a test with `ITIMER_PROF` (user + system time, unlike `ITIMER_VIRTUAL`) at 1.2× the limit, re-firing every 0.5 s, so noise near the limit doesn't decide the verdict;
      - **enforces** a whole-run budget with `RLIMIT_CPU`, because submitted code can catch or disarm the timer but can't raise the hard rlimit: the kernel kills it;
      - **blocks fork** with `RLIMIT_NPROC = 0`, so work can't move into a child process that neither the CPU measurement nor the opcode counter sees. Root ignores `RLIMIT_NPROC`, so the sandbox runs as `--user=65534:65534`.
 
-     The container's wall-clock `timeout` stays as the backstop for code that sleeps or blocks.
+     - **stops idle code** with a per-test wall-clock limit (`ITIMER_REAL`, `TEST_WALL_LIMIT_MS`, default 6 s = 2 × the CPU limit ÷ the 0.5 CPU share). It is set high enough that it never decides a CPU-bound verdict; it only catches code that sleeps or blocks.
+
+     The container's `timeout` stays as the whole-run backstop.
+
+     **Identical nodes, not any hardware.** CPU time removes the effect of load but not of core speed: the same test took 1.12 s of CPU on a performance core and 1.74 s on an efficiency core of the hybrid laptop CPU, and 2.40 s with another sandbox on the same physical core's second hardware thread. Like Codeforces or DMOJ, the design assumes identical worker nodes, and verdicts within a margin of the limit can differ between unlike machines. Opcode budgets (deterministic, but blind to C builtins) and hardware instruction counters (`perf_event_open`, blocked by Docker's default seccomp profile without extra capabilities, invariant #7) were considered and rejected. For reproducible local benchmarks, `SANDBOX_CPUSET` pins sandboxes to chosen CPUs (one per physical performance core); it is a local benchmark setting only.
    - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions. The worker logs the image ID at start-up and, when `JUDGE_IMAGE_ID` is set, refuses to start with any other image.
 
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
@@ -514,7 +518,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Poison submission that crashes the worker every time | Repeated stalls | BullMQ `maxStalledCount` fails the job and the `failed` handler writes `FAILED` / `SYSTEM_ERROR` to Postgres; if that write is lost, the reconciler's `attempts >= 5` cap marks it instead | Terminal state, shown to the contestant as `SYSTEM_ERROR`; doesn't loop forever or starve others |
 | Contestant code crashes its own sandbox (segfault, OOM-killed container) | Container exits abnormally | Treated as a `RUNTIME_ERROR` verdict and committed, not retried | One verdict, no retry loop |
 | Contestant code: infinite loop, fork bomb, memory blow-up, network access | Hostile or buggy code | Sandbox limits: CPU-time limit, 30 s container timeout, `--memory`, `--pids-limit`, `--network=none`, read-only FS | Normal verdict (TLE / runtime error), worker unaffected |
-| Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node |
+| Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node of the same type (verdicts near the limit can differ on unlike hardware, §3.6 rule 4) |
 | Worker node scaled down mid-job | `SIGTERM` | Graceful shutdown finishes running containers; anything left is covered by the lease + stall detection | No lost work |
 
 ### 4.4 Events (Debezium, Kafka, leaderboard)
@@ -559,6 +563,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
 - **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
+- **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). Scores (opcode counts) are unaffected.
 - **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
 - **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 
@@ -589,7 +594,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Result fan-out | Kafka | Redis pub/sub | Pub/sub has no persistence or replay; Kafka supports independent consumer groups |
 | Leaderboard ranking | Packed rank value + `ZADD GT` | `ZADD GT score` | Plain score can't express the instruction tie-break |
 | Rate limiting | Redis Lua token bucket | Per-process limiter, fixed window | Per-process limits multiply by replica count; fixed windows allow 2× boundary bursts |
-| Time limits | CPU time | Wall clock | Wall clock varies with node load, so verdicts would differ between nodes |
+| Time limits | CPU time on identical nodes | Wall clock; opcode budget | Wall clock varies with node load; an opcode budget can't see time spent in C builtins |
 | Environment | Fully local Docker Compose (same file on one VM for a live link) | Supabase + Upstash + Vercel | Chaos tests need to kill components; Debezium and Sentinel need infrastructure control; no per-command billing; serverless can't hold connections. See §7.1 |
 | Postgres access | `pg` driver, direct connections | `supabase-js` (PostgREST over HTTP) | Session advisory locks and `LISTEN/NOTIFY` need a persistent connection; real transactions; lighter than the local Supabase stack. See §7.2 |
 

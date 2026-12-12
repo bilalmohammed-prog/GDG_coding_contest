@@ -48,7 +48,12 @@ export function buildDockerArgs(opts: {
   testsPath: string;
   image: string;
   containerTimeoutSeconds: number;
+  /** Local benchmarks only (SANDBOX_CPUSET): restricts which CPUs the sandbox may use. */
+  cpuset?: string;
 }): string[] {
+  if (opts.cpuset !== undefined && opts.cpuset !== '' && !/^[0-9]+([,-][0-9]+)*$/.test(opts.cpuset)) {
+    throw new Error(`Invalid cpuset "${opts.cpuset}"`);
+  }
   if (!Number.isInteger(opts.containerTimeoutSeconds) || opts.containerTimeoutSeconds <= 0) {
     throw new Error(`containerTimeoutSeconds must be a positive integer, got ${opts.containerTimeoutSeconds}`);
   }
@@ -61,6 +66,7 @@ export function buildDockerArgs(opts: {
     // Non-root: RLIMIT_NPROC (no fork, set by the driver) is ignored for root.
     '--user=65534:65534',
     '--read-only',
+    ...(opts.cpuset ? [`--cpuset-cpus=${opts.cpuset}`] : []),
     '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
     '-e', 'PYTHONHASHSEED=0',
     '-v', `${opts.solutionPath}:/app/driver.py:ro`,
@@ -225,6 +231,7 @@ export async function judgeSubmission(
       await fs.mkdir(jobDir, { recursive: true });
       await fs.writeFile(solutionPath, buildDriverScript(sub.code, sub.problem.entryFunctionName, {
         testCpuLimitMs: config.testCpuLimitMs,
+        testWallLimitMs: config.testWallLimitMs,
         testCount: sub.problem.testCases.length,
       }));
       await fs.writeFile(testsPath, JSON.stringify(sub.problem.testCases));
@@ -238,6 +245,7 @@ export async function judgeSubmission(
         testsPath,
         image: config.judgeImage,
         containerTimeoutSeconds: config.containerTimeoutSeconds,
+        cpuset: config.sandboxCpuset,
       })),
       config.containerTimeoutSeconds,
     );

@@ -151,7 +151,7 @@ Dockerfile.judge
 - [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
-- [ ] Per-test time limit uses CPU time: `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork; replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
+- [x] Per-test time limit uses CPU time: `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork, a 6 s per-test wall limit for code that sleeps; replacing `signal.alarm`. Verdicts are the same on identical nodes (CPU time varies with core speed); `SANDBOX_CPUSET` pins sandboxes for local benchmarks only. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
 - [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**

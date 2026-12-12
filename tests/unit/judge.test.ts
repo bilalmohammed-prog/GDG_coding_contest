@@ -111,6 +111,14 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
     expect(args.slice(-3)).toEqual(['sh', '-c', `timeout 30s python /app/driver.py; echo "${EXIT_MARKER}$?" >&2`]);
   });
 
+  it('adds --cpuset-cpus only when a cpuset is given (local benchmarks), and validates it', () => {
+    const base = { solutionPath: 'a', testsPath: 'b', image: 'i', containerTimeoutSeconds: 30 };
+    expect(buildDockerArgs(base).join(' ')).not.toContain('--cpuset-cpus');
+    expect(buildDockerArgs({ ...base, cpuset: '' }).join(' ')).not.toContain('--cpuset-cpus');
+    expect(buildDockerArgs({ ...base, cpuset: '0,2,4-6' })).toContain('--cpuset-cpus=0,2,4-6');
+    expect(() => buildDockerArgs({ ...base, cpuset: '0; rm -rf /' })).toThrow();
+  });
+
   it('rejects a non-integer timeout (it is interpolated into the shell command)', () => {
     expect(() => buildDockerArgs({ solutionPath: 'a', testsPath: 'b', image: 'i', containerTimeoutSeconds: 1.5 })).toThrow();
   });
@@ -121,21 +129,26 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
 });
 
 describe('buildDriverScript', () => {
-  const s = buildDriverScript('def f(x):\n    return x', 'f', { testCpuLimitMs: 1500, testCount: 7 });
+  const s = buildDriverScript('def f(x):\n    return x', 'f', { testCpuLimitMs: 1500, testWallLimitMs: 6000, testCount: 7 });
 
   it('embeds the code and entry function', () => {
     expect(s).toContain('def f(x):\n    return x');
     expect(s).toContain('output = f(**test)');
   });
 
-  it('uses a CPU-time timer with a 1.2x grace, not SIGALRM', () => {
+  it('uses a CPU-time timer with a 1.2x grace and judges by measured CPU time', () => {
     expect(s).toContain('signal.setitimer(signal.ITIMER_PROF, 1.7999999999999998, 0.5)'.replace('1.7999999999999998', String(1.5 * 1.2)));
-    expect(s).toContain('if __cpu_seconds() - started > 1.5:');
-    expect(s).not.toMatch(/SIGALRM|signal\.alarm/);
+    expect(s).toContain('if __cpu_seconds() - started > 1.5 or');
+    expect(s).not.toMatch(/signal\.alarm/);
+  });
+
+  it('adds a per-test wall-clock backstop for code that sleeps', () => {
+    expect(s).toContain('signal.setitimer(signal.ITIMER_REAL, 6, 0.5)');
+    expect(s).toContain('__wall_seconds() - wall_started > 6:');
   });
 
   it('caps the whole run with RLIMIT_CPU and blocks fork, before the contestant code', () => {
-    const { soft, hard } = cpuRlimit({ testCpuLimitMs: 1500, testCount: 7 });
+    const { soft, hard } = cpuRlimit({ testCpuLimitMs: 1500, testWallLimitMs: 6000, testCount: 7 });
     expect({ soft, hard }).toEqual({ soft: 14, hard: 16 }); // ceil(7 * 1.5 * 1.2) + 1
     const rlimit = s.indexOf(`resource.setrlimit(resource.RLIMIT_CPU, (${soft}, ${hard}))`);
     const nproc = s.indexOf('resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))');

@@ -97,6 +97,8 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
 | `JUDGE_IMAGE` | `contest-judge` | | Sandbox image name |
+| `TEST_WALL_LIMIT_MS` | `6000` | | Per-test wall-clock backstop for code that sleeps or blocks; keep it ≥ 2 × `TEST_CPU_LIMIT_MS` ÷ 0.5 |
+| `SANDBOX_CPUSET` | empty | | **Local benchmarks only.** Pins sandboxes to these CPUs (`--cpuset-cpus`), e.g. one per physical performance core, for reproducible verdicts near the limit |
 | `JUDGE_IMAGE_ID` | empty | | Expected image ID (`sha256:…`); if set, the worker refuses to start with a different image |
 | `MIGRATIONS_DIR` | `migrations` | | Where `migrate` finds SQL files |
 

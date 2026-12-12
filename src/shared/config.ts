@@ -40,6 +40,10 @@ export function loadConfig(env: Env = process.env) {
     // 1500 ms of CPU = the old 3 s wall-clock limit at --cpus=0.5 on an idle machine
     // (measured: 3.0 s wall gives 1.51 s CPU), minus the dependence on load.
     testCpuLimitMs: int(env, 'TEST_CPU_LIMIT_MS', 1500),
+    // Per-test wall-clock backstop for code that sleeps or blocks. Must stay well above
+    // TEST_CPU_LIMIT_MS / the sandbox CPU share (0.5), or it decides CPU-bound verdicts
+    // and brings back the load dependence: 2 x 1500 / 0.5 = 6000.
+    testWallLimitMs: int(env, 'TEST_WALL_LIMIT_MS', 6000),
     // Whole-container limit enforced by `timeout` around the driver.
     containerTimeoutSeconds: int(env, 'CONTAINER_TIMEOUT_SECONDS', 30),
     // Must be the same absolute path on the host and in the worker container,
@@ -49,6 +53,10 @@ export function loadConfig(env: Env = process.env) {
     // Expected image ID (sha256:…) of judgeImage. When set, a worker whose local image
     // differs refuses to start: opcode counts depend on the exact interpreter build.
     judgeImageId: str(env, 'JUDGE_IMAGE_ID', ''),
+    // LOCAL BENCHMARKS ONLY: pin sandboxes to these CPUs (--cpuset-cpus), e.g. one
+    // performance core per sandbox on a hybrid laptop, for reproducible verdicts near
+    // the limit. Empty in production: nodes are assumed identical.
+    sandboxCpuset: str(env, 'SANDBOX_CPUSET', ''),
 
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),

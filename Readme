@@ -59,8 +59,9 @@ Client → api (Express, :8080) → BullMQ queue (redis) → worker
 | `--user=65534:65534` | non-root | lets the driver block `fork` with `RLIMIT_NPROC` (root ignores it) |
 | `--read-only` + `--tmpfs /tmp` | `noexec,nosuid,16m` | contestant code can't write to or execute from disk |
 | per-test CPU limit | 1.5s CPU | a test is TLE if its measured CPU time (`getrusage`) is over the limit; `ITIMER_PROF` stops it at 1.2× |
+| per-test wall limit | 6s | stops code that sleeps or blocks (uses no CPU time) |
 | `RLIMIT_CPU` | whole run | the kernel kills code that disarms the per-test timer |
-| outer `timeout` | 30s | wall-clock backstop for code that sleeps or blocks (uses no CPU time) |
+| outer `timeout` | 30s | whole-run wall-clock backstop |
 | `PYTHONHASHSEED=0` | fixed | deterministic hashing → deterministic dict/set iteration order across runs |
 
 ### Scoring model

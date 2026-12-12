@@ -29,16 +29,25 @@
 //   - No fork: RLIMIT_NPROC = 0, so work can't move into a child
 //     process that neither the CPU measurement nor the opcode
 //     counter sees. Needs a non-root sandbox user: root ignores it.
-// The container's wall-clock `timeout` stays as the backstop for
-// code that sleeps or blocks (no CPU time used).
+//   - Idle: a per-test wall-clock limit (ITIMER_REAL), set well
+//     above the CPU limit / CPU share, stops code that sleeps or
+//     blocks without ever deciding a CPU-bound verdict.
+// The container's `timeout` stays as the whole-run backstop.
+//
+// CPU time is the same on identical nodes, not on any hardware:
+// a slower core needs more CPU time for the same work (measured on
+// a hybrid laptop CPU: 1.12 s on a P-core, 1.74 s on an E-core).
+// Like other judges, the design assumes identical worker nodes.
 // ------------------------------------------------------------
 
 export const CPU_GRACE_FACTOR = 1.2;
 const REARM_SECONDS = 0.5;
 
 export type DriverLimits = {
-  /** Per-test CPU time limit, in milliseconds. */
+  /** Per-test CPU time limit, in milliseconds: decides TLE. */
   testCpuLimitMs: number;
+  /** Per-test wall-clock limit, in milliseconds: a backstop for code that sleeps or blocks. */
+  testWallLimitMs: number;
   /** Number of test cases: sizes the whole-run RLIMIT_CPU budget. */
   testCount: number;
 };
@@ -55,12 +64,14 @@ export function buildDriverScript(
   limits: DriverLimits,
 ): string {
   const limitSeconds = limits.testCpuLimitMs / 1000;
+  const wallSeconds = limits.testWallLimitMs / 1000;
   const { soft, hard } = cpuRlimit(limits);
   return `
 import sys
 import json
 import resource
 import signal
+import time
 
 class TestTimeout(BaseException):
     pass
@@ -68,11 +79,15 @@ class TestTimeout(BaseException):
 def __timeout_handler(signum, frame):
     raise TestTimeout()
 
+def __wall_seconds():
+    return time.monotonic()
+
 def __cpu_seconds():
     r = resource.getrusage(resource.RUSAGE_SELF)
     return r.ru_utime + r.ru_stime
 
 signal.signal(signal.SIGPROF, __timeout_handler)
+signal.signal(signal.SIGALRM, __timeout_handler)
 resource.setrlimit(resource.RLIMIT_CPU, (${soft}, ${hard}))
 resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
 
@@ -100,7 +115,9 @@ def __run_all():
         counter = __OpcodeCounter()
         result = None
         started = __cpu_seconds()
+        wall_started = __wall_seconds()
         signal.setitimer(signal.ITIMER_PROF, ${limitSeconds * CPU_GRACE_FACTOR}, ${REARM_SECONDS})
+        signal.setitimer(signal.ITIMER_REAL, ${wallSeconds}, ${REARM_SECONDS})
 
         # Outer try: the timer can fire anywhere, including while formatting
         # the contestant's exception (which runs their __str__).
@@ -117,9 +134,10 @@ def __run_all():
             result = {"ok": False, "error": "TIME_LIMIT_EXCEEDED"}
         finally:
             signal.setitimer(signal.ITIMER_PROF, 0)
+            signal.setitimer(signal.ITIMER_REAL, 0)
             sys.settrace(None)
 
-        if __cpu_seconds() - started > ${limitSeconds}:
+        if __cpu_seconds() - started > ${limitSeconds} or __wall_seconds() - wall_started > ${wallSeconds}:
             result = {"ok": False, "error": "TIME_LIMIT_EXCEEDED"}
         result["instructions"] = counter.count
         results.append(result)

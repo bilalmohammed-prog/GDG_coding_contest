@@ -13,6 +13,7 @@ import type { SandboxOutcome, SandboxRun } from '../../src/worker/judge.js';
 
 const run = util.promisify(execFile);
 const LIMIT_MS = 1500;
+const WALL_LIMIT_MS = 6000;
 const CONTAINER_TIMEOUT = 30;
 
 let dir: string;
@@ -29,7 +30,7 @@ async function sandbox(code: string, testCount = 2): Promise<SandboxOutcome & { 
   const name = `t${Math.random().toString(36).slice(2)}`;
   const driverPath = path.join(dir, `${name}.py`);
   const testsPath = path.join(dir, `${name}.json`);
-  await writeFile(driverPath, buildDriverScript(code, 'f', { testCpuLimitMs: LIMIT_MS, testCount }));
+  await writeFile(driverPath, buildDriverScript(code, 'f', { testCpuLimitMs: LIMIT_MS, testWallLimitMs: WALL_LIMIT_MS, testCount }));
   await writeFile(testsPath, JSON.stringify(Array.from({ length: testCount }, (_, i) => ({ x: i + 1 }))));
   const args = buildDockerArgs({ solutionPath: driverPath, testsPath, image: 'contest-judge', containerTimeoutSeconds: CONTAINER_TIMEOUT });
 
@@ -70,9 +71,15 @@ describe('sandbox CPU limits', () => {
     expect(r.results?.[1]).toMatchObject({ ok: true, output: 4 });
   });
 
-  it('sleeping uses no CPU time, so it is not a per-test TLE', async () => {
+  it('sleeping uses no CPU time, so a short sleep is not a TLE', async () => {
     const r = await sandbox('import time\ndef f(x):\n    time.sleep(2)\n    return x * 2\n');
     expect(r.results?.map((t) => t.ok)).toEqual([true, true]);
+  });
+
+  it('sleeping past the per-test wall limit (6 s) is TLE, and the run carries on', async () => {
+    const r = await sandbox('import time\ndef f(x):\n    if x == 1:\n        time.sleep(60)\n    return x * 2\n');
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
+    expect(r.results?.[1]).toMatchObject({ ok: true, output: 4 });
   });
 
   it('finishing over the limit is TLE even though the timer (1.2x) never fired', async () => {
