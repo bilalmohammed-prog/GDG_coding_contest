@@ -3,31 +3,36 @@
   "version": "1.0.0",
   "type": "module",
   "description": "",
-  "main": "index.js",
+  "main": "dist/src/api/server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start:api": "npx tsx src/index.ts",
-    "start:worker": "npx tsx src/worker.ts",
-    "start": "sh start.sh"
+    "start": "docker compose up -d --build",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p .",
+    "migrate": "tsx scripts/migrate.ts",
+    "dev:api": "tsx src/api/server.ts",
+    "dev:worker": "tsx src/worker/worker.ts",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "diagram": "mmdc -i docs/architecture.mmd -o docs/architecture.png"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@supabase/supabase-js": "^2.112.4",
-    "@types/express": "^5.0.6",
-    "@types/node": "^26.4.0",
     "bullmq": "^6.3.1",
-    "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "ioredis": "^6.0.0",
-    "typescript": "^7.0.2"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@mermaid-js/mermaid-cli": "^12.2.0",
-    "pm2": "^7.0.4",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
     "puppeteer": "^25.19.0",
-    "supabase": "^2.116.0",
-    "tsx": "^4.23.12"
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

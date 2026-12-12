@@ -613,9 +613,10 @@ docker compose up -d --scale api=3 --scale worker=4
 | Upstash Redis | `redis-primary` + 2 replicas + 3 Sentinels |
 | Supabase Postgres | `postgres:16` with `wal_level=logical`, data on a named volume |
 | PM2 | Docker Compose `--scale` |
+| — (new) | `migrate` (one-shot: applies `migrations/`, then exits; `api` and `worker` wait for it) and `judge-image` (build-only: builds the sandbox image) |
 | — (new) | `kafka` (KRaft mode, no ZooKeeper), `kafka-connect` (Debezium), `leaderboard`, `reconciler`, `prometheus`, `grafana`, `jaeger` |
 
-Workers mount the host Docker socket to start sandboxes, plus a job directory at the same path on host and container (see `DEMO.md` §A.4 for why).
+Workers mount the host Docker socket to start sandboxes, plus a job directory at the same path on host and container (see `DEMO.md` §A.4 for why). The worker container runs as root, because the socket's group id differs between machines. That adds no access: anything that can use the socket already controls the host's Docker daemon. Contestant code never runs in the worker container, only in the sandbox (§3.6).
 
 ### 7.1 Why fully local
 
@@ -639,7 +640,7 @@ The local stack uses a plain `postgres:16` container rather than `supabase start
 - **Lighter.** The local Supabase stack starts around 10 containers (auth, storage, realtime, Studio, …) that this project doesn't use. One Postgres container is about 100 MB.
 - **More natural code.** Real transactions, `LISTEN/NOTIFY` and pool settings, instead of wrapping everything in RPC functions.
 
-The change is small. Supabase code lives only in `src/supabase.ts` and the result-saving block of `src/worker.ts`, and that block is being replaced by `commit_result` anyway. Schema changes become plain SQL migration files (e.g. `node-pg-migrate`, or `docker-entrypoint-initdb.d` for first start).
+The change is small. Supabase code lives only in `src/supabase.ts` and the result-saving block of `src/worker.ts`, and that block is being replaced by `commit_result` anyway. Schema changes are plain numbered SQL files in `migrations/`, applied by a small runner (`scripts/migrate.ts`, about 70 lines) instead of `node-pg-migrate` or `docker-entrypoint-initdb.d`. Each file runs in its own transaction, and the runner records it in `schema_migrations` with a checksum, so editing an applied migration is an error. A Postgres advisory lock makes concurrent runs safe. `initdb.d` was rejected because it only runs on an empty data volume, so later migrations would never apply to an existing database.
 
 ### 7.3 Optional: a live public URL
 

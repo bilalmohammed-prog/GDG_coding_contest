@@ -3,34 +3,37 @@
 A remote code execution and judging system built for GDG VIT Chennai's speed-coding
 event. Contestants submit Python solutions over HTTP; the system compiles/runs each
 submission inside an isolated Docker sandbox, scores it against a reference-instruction
-benchmark, and persists the best result per contestant to Supabase.
+benchmark, and persists the best result per contestant to Postgres.
 
-**Live API:** `https://gdg-coding-contest-6dnm-5xv6okg8n-bilal-mohammed-s-projects.vercel.app/`
-**Stack:** Node.js (TypeScript, ESM) · Express · BullMQ · Upstash Redis · Docker · Supabase (Postgres) · PM2
+**Stack:** Node.js (TypeScript, ESM) · Express · BullMQ · Redis · Docker · PostgreSQL (`pg`) · Docker Compose
+
+> **Status:** being rebuilt as a distributed system (see `ARCHITECTURE.md` and
+> `IMPLEMENTATION_PLAN.md`). Phase 0 moved it from Supabase, Upstash, Vercel and PM2 to a
+> single local Docker Compose stack with unchanged judging behaviour. §2–§5 below describe
+> the original hosted deployment and are kept as the project's history.
 
 ---
 
 ## 1. How It Works
 
 ```
-Client → API server (Express) → BullMQ queue (Upstash Redis) → Worker pool (PM2)
-                                                                       │
-                                                                       ▼
-                                                        Docker judge container (per submission)
-                                                                       │
-                                                                       ▼
-                                                              Supabase (submissions table)
+Client → api (Express, :8080) → BullMQ queue (redis) → worker
+                                                          │  host Docker socket
+                                                          ▼
+                                            contest-judge sandbox (per submission)
+                                                          │
+                                                          ▼
+                                                postgres (submissions table)
 ```
 
 1. **Submit** — `POST /api/submit` validates the payload, checks the `problemId` exists
    in the in-process `PROBLEM_REGISTRY`, and pushes a job (`code`, `language`,
-   `problemId`, `user_id`) onto a BullMQ queue (`code-submissions`) backed by Upstash
-   Redis. The API never runs contestant code itself — it only enqueues and returns a
+   `problemId`, `user_id`) onto a BullMQ queue (`code-submissions`) backed by Redis. The API never runs contestant code itself — it only enqueues and returns a
    `submissionId` immediately (`status: "QUEUED"`).
 2. **Poll** — `GET /api/submission/:id` reports BullMQ job state (`waiting` /
    `active` / `completed` / `failed`) plus the judge's return value once available.
-3. **Judge** — a pool of BullMQ workers (`src/worker.ts`, concurrency `5` per worker
-   process, run under PM2 across `4` processes) pulls jobs off the queue. For each job:
+3. **Judge** — the BullMQ worker (`src/worker/worker.ts`, `WORKER_CONCURRENCY` jobs at
+   once, default `10`) pulls jobs off the queue. For each job:
    - Wraps the contestant's function in a generated `driver.py` that loads
      `tests.json`, calls the contestant's entry function per test case, and measures
      **CPU instruction count** via `sys.settrace(..., f_trace_opcodes=True)` scoped to
@@ -42,7 +45,7 @@ Client → API server (Express) → BullMQ queue (Upstash Redis) → Worker pool
    - Parses the container's JSON stdout into per-test results and computes a score.
 4. **Persist** — if the submission scores above `0`, the worker compares it against the
    contestant's existing best (`(user_id, problem_id)` is the upsert key) and only
-   overwrites Supabase if the new attempt is strictly better (higher score, or equal
+   overwrites the row if the new attempt is strictly better (higher score, or equal
    score with a lower instruction count — i.e. a more efficient solution).
 
 ### Sandbox constraints (per container)
@@ -239,47 +242,42 @@ Upstash queue) was the actual fix underlying most of the individual bugs above.
 
 ```
 src/
-  index.ts              # Express API: POST /api/submit, GET /api/submission/:id
-  worker.ts             # BullMQ worker: driver-script generation, Docker exec, scoring, persistence
-  queue.ts              # ioredis connection + BullMQ Queue definition
-  supabase.ts           # Supabase client (publishable/anon key)
-  database.types.ts     # Generated Supabase types (submissions table, leaderboard view)
-  problems/
-    types.ts            # ProblemModule interface — plug-in contract for new problems
-    index.ts             # PROBLEM_REGISTRY
-    topKFrequent.ts      # Top-K Frequent Elements: test cases, tie-aware answer checking
-Dockerfile.judge         # Sandboxed Python 3.10 image the judge runs contestant code in
-start.sh                 # Convenience script: runs API + worker together (single-host use only)
-load_test.py             # 100-submission concurrent load test against the deployed API
+  shared/      config.ts (all env settings), db.ts (pg Pool), queue.ts (BullMQ queue)
+  api/         server.ts: POST /api/submit, GET /api/submission/:id, GET /healthz
+  worker/      worker.ts (BullMQ worker + persistence), judge.ts (docker run + scoring),
+               driver.py.ts (driver script run inside the sandbox)
+  problems/    types.ts (ProblemModule contract), index.ts (registry), topKFrequent.ts
+migrations/    numbered SQL files, applied by scripts/migrate.ts
+tests/         unit/ and integration/ (vitest)
+docker-compose.yml   postgres, redis, migrate, judge-image, api, worker
+Dockerfile.app       one Node image for api, worker and migrate
+Dockerfile.judge     sandbox image (python:3.10-slim, pinned by digest)
+load_test.py         concurrent load test (up to 1000 submissions)
 ```
 
-## 7. Environment Variables
+## 7. Configuration
 
-| Variable | Used by | Purpose |
-|---|---|---|
-| `REDIS_URL` | API + worker | Upstash Redis connection string for the BullMQ queue |
-| `SUPABASE_URL` | API + worker | Supabase project URL |
-| `SUPABASE_PUBLISHABLE_KEY` | API + worker | Supabase anon/publishable key (RLS-scoped) |
-| `PORT` | API | HTTP port (defaults to `3000`) |
+Every setting comes from an env var read in `src/shared/config.ts` (`DATABASE_URL`,
+`REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). The full
+table of variables, ports, container names and credentials is in **`LOCAL_SETUP.md`**.
 
 ## 8. Running Locally
 
+Needs Docker with Compose v2, plus Node 22 for the tests. No cloud accounts or keys.
+
 ```bash
 npm install
+docker compose up -d --build     # builds the images, migrates, starts api + worker
+curl localhost:8080/healthz      # {"ok":true}
 
-# build the judge sandbox image once
-docker build -t contest-judge -f Dockerfile.judge .
-
-# terminal 1 — API only
-npm run start:api
-
-# terminal 2 — worker only (needs Docker available on this machine)
-npm run start:worker
+npm test                         # unit + integration (integration needs the stack up)
+docker compose logs -f worker
+docker compose down              # add -v to delete the database and queue data
 ```
 
-`start.sh` runs both together and is convenient for a single-host local setup, but is
-**not** what production uses — production keeps the API and worker on separate hosts
-(see §4).
+If ports 5432 or 6379 are taken on your machine (a local Postgres or Redis), set
+`POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` and point `DATABASE_URL` at the new port for the
+tests. See `LOCAL_SETUP.md`.
 
 ## 9. API Reference
 
@@ -312,11 +310,14 @@ npm run start:worker
 
 ## 10. Load Testing
 
-Simulates 100 concurrent contestants (mix of correct, inefficient, buggy, crashing, and
-deliberately slow/hanging submissions) against the live deployment, then polls every
-submission to a terminal state and prints throughput + a full status breakdown.
+Sends up to 1000 submissions (a mix of correct, inefficient, wrong, crashing and
+deliberately slow/hanging solutions) concurrently, polls each to a verdict, and prints
+throughput, the verdict breakdown and p50/p95 time to verdict.
 
 ```bash
-pip install httpx --break-system-packages   # or use a virtualenv
-curl -s https://raw.githubusercontent.com/bilalmohammed-prog/GDG_coding_contest/main/load_test.py | python3
+pip install httpx                # or use a virtualenv
+python load_test.py -n 500 --quiet            # against http://localhost:8080
+python load_test.py --url http://host:8080    # or JUDGE_URL=...
 ```
+
+Measured numbers for each phase are in `docs/benchmarks.md`.

@@ -1,0 +1,117 @@
+# Whole judge stack, fully local. `docker compose up -d --build`
+name: judge
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile.app
+  image: judge-app
+  networks: [judge-net]
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/judge
+  REDIS_URL: redis://redis:6379
+
+services:
+  postgres:
+    image: postgres:16
+    # Logical WAL from day one: Debezium reads it in Phase 4. The slot cap stops
+    # a stalled connector from filling the disk.
+    command: [postgres, -c, wal_level=logical, -c, max_slot_wal_keep_size=2GB]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: judge
+    volumes: [pgdata:/var/lib/postgresql/data]
+    # Host access for psql and tests, bound to localhost only.
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"]
+    networks: [judge-net]
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, judge]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    # AOF so queued jobs survive a restart; noeviction so BullMQ keys are never
+    # silently dropped under memory pressure.
+    command: [redis-server, --appendonly, "yes", --appendfsync, everysec, --maxmemory-policy, noeviction]
+    volumes: [redisdata:/data]
+    ports: ["127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"]
+    networks: [judge-net]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # One-shot: applies migrations/ and exits. api and worker wait for it.
+  migrate:
+    <<: *app
+    command: [node, dist/scripts/migrate.js]
+    environment: *app-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  # Build-only: builds the sandbox image `contest-judge`, then exits.
+  judge-image:
+    build:
+      context: .
+      dockerfile: Dockerfile.judge
+    image: contest-judge
+    command: ["true"]
+    network_mode: none
+    restart: "no"
+
+  api:
+    <<: *app
+    command: [node, dist/src/api/server.js]
+    environment:
+      <<: *app-env
+      PORT: "3000"
+    # 8080 is the public entry point; Nginx takes it over in Phase 3.
+    ports: ["${API_HOST_PORT:-8080}:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://localhost:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: [node, dist/src/worker/worker.js]
+    # Root to use the host Docker socket (its group id differs per machine).
+    user: root
+    environment:
+      <<: *app-env
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
+      CONTAINER_TIMEOUT_SECONDS: ${CONTAINER_TIMEOUT_SECONDS:-30}
+      JOB_DIR: /tmp/judge-jobs
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same absolute path on host and container: the host daemon resolves the
+      # sandbox's -v paths on the host (DEMO.md §A.4).
+      - /tmp/judge-jobs:/tmp/judge-jobs
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      judge-image: { condition: service_completed_successfully }
+    # Let in-flight judges finish on `docker compose stop`.
+    stop_grace_period: 40s
+    restart: unless-stopped
+
+networks:
+  judge-net:
+    name: judge-net
+
+volumes:
+  pgdata:
+  redisdata:

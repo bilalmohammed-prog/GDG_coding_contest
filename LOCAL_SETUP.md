@@ -1,0 +1,145 @@
+# Local setup: ports, names, credentials, commands
+
+Everything needed to run the judge stack on this machine by hand. Current as of
+Phase 0 (task 0.4 done). Update it when a phase adds services or settings.
+
+## TL;DR
+
+```bash
+# This machine runs its own Postgres (5432) and Redis (6379): move the stack's
+# host ports out of the way. Needed in EVERY shell that runs `docker compose`.
+export POSTGRES_HOST_PORT=5433 REDIS_HOST_PORT=6380
+
+docker compose up -d --build          # build + start everything
+docker compose ps -a                  # api/postgres/redis/worker "Up"; migrate + judge-image "Exited (0)"
+curl localhost:8080/healthz           # {"ok":true}
+
+npm run test:unit
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge npm run test:integration
+
+docker compose down                   # stop, keep data
+docker compose down -v                # stop AND delete Postgres/Redis data
+```
+
+If you forget the `export`, Compose recreates Redis/Postgres on 6379/5432,
+fails with `address already in use`, and the API and worker go down with it.
+Run the `export` and `docker compose up -d` again.
+
+Tip: put the two variables in a `.env` file in the repo root and Compose picks
+them up automatically. (A git-ignored `.env` already exists from the old
+Supabase setup; add the two lines to it or replace it.)
+
+## Services
+
+Compose project `judge`, network `judge-net`. Container names are `judge-<service>-1`.
+
+| Service | Image | Host port → container port | Role |
+|---|---|---|---|
+| `postgres` | `postgres:16` | `127.0.0.1:5433` → `5432` (default host port 5432) | Source of truth. `wal_level=logical`, `max_slot_wal_keep_size=2GB` |
+| `redis` | `redis:7` | `127.0.0.1:6380` → `6379` (default host port 6379) | BullMQ queue. AOF `everysec`, `noeviction` |
+| `migrate` | `judge-app` | none | One-shot: applies `migrations/*.sql`, exits 0 |
+| `judge-image` | `contest-judge` | none | Build-only: builds the sandbox image, exits 0 |
+| `api` | `judge-app` | `0.0.0.0:8080` → `3000` | HTTP API |
+| `worker` | `judge-app` | none | Judges submissions in Docker sandboxes |
+
+Postgres and Redis are bound to `127.0.0.1` only. The API on 8080 listens on all interfaces.
+
+Startup order: postgres + redis healthy → migrate exits 0 → api, worker
+(the worker also waits for `judge-image`).
+
+## Credentials and connection strings
+
+| What | From the host | Inside `judge-net` (containers) |
+|---|---|---|
+| Postgres | `postgres://postgres:postgres@localhost:5433/judge` | `postgres://postgres:postgres@postgres:5432/judge` |
+| Redis | `redis://localhost:6380` | `redis://redis:6379` |
+| API | `http://localhost:8080` | `http://api:3000` |
+
+Postgres: user `postgres`, password `postgres`, database `judge`. Local-only, not secrets.
+
+```bash
+docker compose exec postgres psql -U postgres -d judge   # psql inside the container (no port needed)
+psql postgres://postgres:postgres@localhost:5433/judge   # psql from the host
+docker compose exec redis redis-cli                      # redis-cli
+```
+
+## API
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/api/submit` | JSON `{ code, language: "python", problemId, user_id }` → `{ status: "QUEUED", submissionId }` |
+| `GET` | `/api/submission/:id` | `{ id, state, result, failedReason }`; `state` is `completed` once judged |
+| `GET` | `/healthz` | `{ "ok": true }` |
+
+```bash
+curl -s -XPOST localhost:8080/api/submit -H 'content-type: application/json' \
+  -d '{"code":"def topKFrequent(nums, k):\n    from collections import Counter\n    return [x for x,_ in Counter(nums).most_common(k)]\n","language":"python","problemId":"top-k-frequent","user_id":1}'
+curl -s localhost:8080/api/submission/1
+```
+
+## Environment variables
+
+Read only through `src/shared/config.ts`. The defaults there are for running on the host.
+
+| Variable | Default | Set in compose to | Meaning |
+|---|---|---|---|
+| `PORT` | `3000` | `3000` (api) | API listen port inside the container |
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5432/judge` | `…@postgres:5432/judge` | Postgres |
+| `DB_POOL_MAX` | `10` | | `pg.Pool` size |
+| `REDIS_URL` | `redis://localhost:6379` | `redis://redis:6379` | Redis |
+| `QUEUE_NAME` | `code-submissions` | | BullMQ queue name |
+| `WORKER_CONCURRENCY` | `10` | `${WORKER_CONCURRENCY:-10}` | Parallel jobs per worker |
+| `TEST_TIME_LIMIT_SECONDS` | `3` | | Per-test-case limit (SIGALRM in the sandbox) |
+| `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
+| `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
+| `JUDGE_IMAGE` | `contest-judge` | | Sandbox image name |
+| `MIGRATIONS_DIR` | `migrations` | | Where `migrate` finds SQL files |
+
+Compose-only (picks the host ports):
+
+| Variable | Default | Use on this machine |
+|---|---|---|
+| `POSTGRES_HOST_PORT` | `5432` | `5433` |
+| `REDIS_HOST_PORT` | `6379` | `6380` |
+| `API_HOST_PORT` | `8080` | `8080` |
+
+Host-side tools:
+
+| Variable | Default | Used by |
+|---|---|---|
+| `JUDGE_URL` | `http://localhost:8080` | integration test, `load_test.py` (or `--url`) |
+| `DATABASE_URL` | see above, **set to `…@localhost:5433/judge`** | integration test, `npm run migrate` |
+
+Note: without `DATABASE_URL`, the integration test connects to port 5432, which is
+this machine's native Postgres, not the stack's.
+
+## Volumes, mounts, images
+
+- Named volumes: `judge_pgdata` (Postgres data), `judge_redisdata` (Redis AOF). `docker compose down -v` deletes both.
+- Worker mounts:
+  - `/var/run/docker.sock`: starts sandbox containers on the host's Docker daemon. The worker runs as `root` to use it.
+  - `/tmp/judge-jobs:/tmp/judge-jobs`: same path on both sides, because the host daemon resolves the sandbox's `-v` paths on the host. Created as root on first start. Each job's folder is deleted afterwards.
+- Images: `judge-app` (`Dockerfile.app`: node:22-bookworm-slim pinned by digest, plus the Docker CLI), `contest-judge` (`Dockerfile.judge`: python:3.10-slim pinned by digest).
+
+## Running outside Docker (dev)
+
+The stack's Postgres and Redis must be up (`docker compose up -d postgres redis`), then:
+
+```bash
+export DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge REDIS_URL=redis://localhost:6380
+npm run migrate
+npm run dev:api        # :3000
+npm run dev:worker     # needs the contest-judge image and Docker access on the host
+```
+
+The compose worker creates `/tmp/judge-jobs` as root, so a host worker run as your
+user can't write there. Give it its own folder: `JOB_DIR=/tmp/judge-jobs-dev npm run dev:worker`.
+
+## Other commands
+
+```bash
+docker compose logs -f worker                  # follow worker logs
+docker compose up -d --build worker api        # rebuild after code changes (keep the export!)
+python load_test.py --url http://localhost:8080
+npm run typecheck
+```

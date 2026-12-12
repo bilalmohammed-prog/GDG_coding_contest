@@ -49,9 +49,7 @@ a measured number.
 
 ## Commands
 
-Before Phase 0 is done, the old setup still applies: `npm run start:api`, `npm run start:worker` (needs `.env` with Supabase/Redis URLs).
-
-From Phase 0 on:
+Ports, container names, credentials and every env var: `LOCAL_SETUP.md`.
 
 ```bash
 docker compose up -d --build                         # whole stack

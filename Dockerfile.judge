@@ -1,5 +1,5 @@
-FROM python:3.10-slim
-
-RUN apt-get update \
-    && apt-get install -y linux-perf \
-    && rm -rf /var/lib/apt/lists/*
+# Sandbox image that runs contestant code. Instruction counting is pure Python
+# (sys.settrace), so no extra packages are needed. Pinned by digest so every
+# machine judges with the exact same interpreter (opcode counts depend on it).
+# python:3.10-slim, multi-arch index digest as of 2026-12-12.
+FROM python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d
