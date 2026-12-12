@@ -4,16 +4,15 @@
 // JUDGE_URL (default http://localhost:8080) and DATABASE_URL
 // (default postgres://postgres:postgres@localhost:5432/judge) select the stack.
 import { randomInt } from 'node:crypto';
-import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
-import { config } from '../../src/shared/config.js';
+// The shared pool, so numeric/bigint columns parse to numbers as in the services.
+import { db } from '../../src/shared/db.js';
 
 const BASE_URL = (process.env.JUDGE_URL ?? 'http://localhost:8080').replace(/\/$/, '');
 const PROBLEM = 'top-k-frequent';
 const TESTS = 7; // top-k-frequent has 7 test cases
 const FULL_SCORE = TESTS + 10; // 1 point per test + all-passed bonus
 
-const db = new pg.Pool({ connectionString: config.databaseUrl, max: 2 });
 afterAll(() => db.end());
 
 // Fresh user ids per run so reruns don't see each other's rows.

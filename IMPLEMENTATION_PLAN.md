@@ -77,9 +77,9 @@ Dockerfile.judge
 - [x] Add `tmp/` to `.gitignore`. The worker writes job files there, and it isn't ignored today.
 
 **0.2 Compose with the data stores**
-- [ ] `docker-compose.yml` with `name: judge` and one network `judge-net`.
-- [ ] `postgres:16` service: `-c wal_level=logical -c max_slot_wal_keep_size=2GB` from day one (Debezium needs it in Phase 4), named volume, healthcheck.
-- [ ] `redis:7` service (single node for now): `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction`, named volume.
+- [x] `docker-compose.yml` with `name: judge` and one network `judge-net`.
+- [x] `postgres:16` service: `-c wal_level=logical -c max_slot_wal_keep_size=2GB` from day one (Debezium needs it in Phase 4), named volume, healthcheck.
+- [x] `redis:7` service (single node for now): `--appendonly yes --appendfsync everysec --maxmemory-policy noeviction`, named volume.
 
 **0.3 Replace Supabase with `pg`**
 - [x] Add `pg` and `@types/pg`, plus a migration tool (`node-pg-migrate`, or plain SQL run by a small script).
@@ -90,9 +90,9 @@ Dockerfile.judge
 
 **0.4 Containerise the services**
 - [x] `src/shared/config.ts`: every setting from env with defaults (`DATABASE_URL`, `REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). Replaces scattered constants and `dotenv` in each file.
-- [ ] `Dockerfile.app`: one Node image for every service, each started with a different command.
-- [ ] `api` and `worker` services in compose. The worker mounts `/var/run/docker.sock` and a job directory **at the same absolute path on host and container** (`/tmp/judge-jobs:/tmp/judge-jobs`). The worker writes job files to `JOB_DIR` instead of `../tmp`. See `DEMO.md` §A.4 for why.
-- [ ] `Dockerfile.judge`: remove `linux-perf` (unused since instruction counting moved to `sys.settrace`), and pin `python:3.10-slim` by digest.
+- [x] `Dockerfile.app`: one Node image for every service, each started with a different command.
+- [x] `api` and `worker` services in compose. The worker mounts `/var/run/docker.sock` and a job directory **at the same absolute path on host and container** (`/tmp/judge-jobs:/tmp/judge-jobs`). The worker writes job files to `JOB_DIR` instead of `../tmp`. See `DEMO.md` §A.4 for why.
+- [x] `Dockerfile.judge`: remove `linux-perf` (unused since instruction counting moved to `sys.settrace`), and pin `python:3.10-slim` by digest.
 
 **0.5 Remove the cloud setup**
 - [x] Delete `vercel.json`, `patches/vercel_deployment.patch`, `start.sh`, and the `supabase/` folder.
