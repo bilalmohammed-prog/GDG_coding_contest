@@ -5,6 +5,7 @@
 // release_submission / mark_failed). Workers never write submissions or
 // event_outbox directly (CLAUDE.md invariant #3).
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import util from 'node:util';
 import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
@@ -14,6 +15,7 @@ import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import type { SubmissionJob } from '../shared/queue.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
+import { checkCapacity, countWorkersOnNode, detectPhysicalCores } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
@@ -47,8 +49,31 @@ async function checkJudgeImage(): Promise<void> {
 }
 await checkJudgeImage();
 
-// One process per container, so hostname:pid names the lease holder.
-export const WORKER_ID = `${os.hostname()}:${process.pid}`;
+// At most one sandbox per physical core on this machine, counting every worker on it
+// (src/worker/capacity.ts). Checked at start-up, by rank: the lowest-numbered workers that
+// fit always start (also after a restart); the ones beyond capacity refuse.
+async function checkNodeCapacity(): Promise<void> {
+  const { cores, source: coreSource } = config.nodePhysicalCores > 0
+    ? { cores: config.nodePhysicalCores, source: 'NODE_PHYSICAL_CORES' }
+    : await detectPhysicalCores();
+  const { workers, rank, source: workerSource } = await countWorkersOnNode();
+  const result = checkCapacity({
+    workers, rank, concurrency: config.workerConcurrency, cores, allowOversubscription: config.allowCpuOversubscription,
+  });
+  const detail = `(cores: ${coreSource}; workers: ${workerSource})`;
+  if (!result.ok) {
+    console.error(`[worker] refusing to start: ${result.message} ${detail}`);
+    process.exit(1);
+  }
+  (result.sandboxes > cores ? console.warn : console.log)(`[worker] capacity: ${result.message} ${detail}`);
+}
+await checkNodeCapacity();
+
+// Lease holder name: hostname:pid:<random>. In a container the pid is always the same
+// and a restarted container keeps its hostname, so without the random part a restarted
+// worker would carry the dead one's name (and could release its leases). Chaos scripts
+// match on the `hostname:` prefix.
+export const WORKER_ID = `${os.hostname()}:${process.pid}:${randomBytes(4).toString('hex')}`;
 
 type ClaimStatus = 'CLAIMED' | 'DONE' | 'RUNNING' | 'FAILED' | 'PENDING' | 'MISSING';
 type SubmissionRow = { code: string; language: string; problem_id: string; lease_until: Date | null };

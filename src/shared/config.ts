@@ -28,6 +28,14 @@ function fraction(env: Env, name: string, fallback: number): number {
   return value;
 }
 
+function flag(env: Env, name: string, fallback: boolean): boolean {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new Error(`Config: ${name} must be 0/1/true/false, got "${raw}"`);
+}
+
 // "host:port,host:port" -> [{ host, port }]. Empty -> [] (connect to REDIS_URL directly).
 function hostList(env: Env, name: string): { host: string; port: number }[] {
   const raw = env[name];
@@ -54,6 +62,10 @@ export function loadConfig(env: Env = process.env) {
     redisSentinelName: str(env, 'REDIS_SENTINEL_NAME', 'judge-primary'),
     queueName: str(env, 'QUEUE_NAME', 'code-submissions'),
 
+    // Proxy hops to trust for the client address (Express `trust proxy`): 1 behind
+    // Nginx, 0 when the API is reached directly.
+    trustProxy: int(env, 'TRUST_PROXY', 0),
+
     // API guards (ARCHITECTURE.md §3.2).
     maxCodeLength: int(env, 'MAX_CODE_LENGTH', 50_000),
     // BullMQ retry policy for infrastructure errors (verdicts are never retried).
@@ -66,7 +78,35 @@ export function loadConfig(env: Env = process.env) {
     // prove the reconciler recovers them. Must be 0 in production.
     faultSkipEnqueue: fraction(env, 'FAULT_SKIP_ENQUEUE', 0),
 
-    workerConcurrency: int(env, 'WORKER_CONCURRENCY', 10),
+    // Distributed rate limiter on POST /api/submit (ARCHITECTURE.md §3.3). Token
+    // buckets in Redis: `*_PER_MIN` is the refill rate, `*_BURST` the bucket size.
+    // A per-minute rate of 0 turns that layer off. Load tests send every request from
+    // one IP, so they raise RATE_LIMIT_IP_PER_MIN / RATE_LIMIT_IP_BURST.
+    rateLimitUserPerMin: int(env, 'RATE_LIMIT_USER_PER_MIN', 5),
+    rateLimitUserBurst: int(env, 'RATE_LIMIT_USER_BURST', 3),
+    rateLimitIpPerMin: int(env, 'RATE_LIMIT_IP_PER_MIN', 30),
+    rateLimitIpBurst: int(env, 'RATE_LIMIT_IP_BURST', 30),
+    // Longest a limiter Redis call (or the queue-depth read) may take before failing
+    // open (buckets) or counting as a failed read (depth).
+    rateLimitTimeoutMs: int(env, 'RATE_LIMIT_TIMEOUT_MS', 100),
+    // Global backpressure: new submits get 503 while the BullMQ waiting count is at or
+    // above this. 0 turns it off.
+    queueMaxWaiting: int(env, 'QUEUE_MAX_WAITING', 1000),
+    // The waiting count is read at most this often, not per request.
+    queueDepthCacheMs: int(env, 'QUEUE_DEPTH_CACHE_MS', 1000),
+    // If Redis can't be read, the last known count is trusted for this long (longer than
+    // a Sentinel failover, ~6 s), then the global layer fails closed.
+    queueDepthStaleMs: int(env, 'QUEUE_DEPTH_STALE_MS', 10_000),
+    backpressureRetryAfterSeconds: int(env, 'BACKPRESSURE_RETRY_AFTER_SECONDS', 5),
+
+    // Sandboxes per worker. All workers' sandboxes on one machine must not exceed its
+    // physical cores (src/worker/capacity.ts): 4 lets one worker start on a 4-core node.
+    workerConcurrency: int(env, 'WORKER_CONCURRENCY', 4),
+    // Physical cores of this machine for that check; 0 = detect from /proc/cpuinfo.
+    nodePhysicalCores: int(env, 'NODE_PHYSICAL_CORES', 0),
+    // BENCHMARKS ONLY: start even with more sandboxes than physical cores (logs a
+    // warning). Verdicts near the time limit then depend on load.
+    allowCpuOversubscription: flag(env, 'ALLOW_CPU_OVERSUBSCRIPTION', false),
     // Claim lease. Must exceed the worst-case judge time (container timeout +
     // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
     leaseSeconds: int(env, 'LEASE_SECONDS', 90),

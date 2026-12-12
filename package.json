@@ -6,7 +6,7 @@
   "main": "dist/src/api/server.js",
   "scripts": {
     "start": "docker compose up -d --build",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && cp src/api/rateLimit.lua dist/src/api/",
     "typecheck": "tsc --noEmit -p .",
     "migrate": "tsx scripts/migrate.ts",
     "dev:api": "tsx src/api/server.ts",
@@ -16,7 +16,8 @@
     "test:integration": "vitest run tests/integration",
     "diagram": "mmdc -i docs/architecture.mmd -o docs/architecture.png",
     "verify": "tsx scripts/verify.ts",
-    "bench:db": "tsx scripts/bench-db.ts"
+    "bench:db": "tsx scripts/bench-db.ts",
+    "bench:ratelimit": "tsx scripts/bench-ratelimit.ts"
   },
   "keywords": [],
   "author": "",

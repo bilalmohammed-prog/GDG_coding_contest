@@ -48,14 +48,13 @@ flowchart TB
     NG["Nginx load balancer<br/><i>clients enter here</i>"] --> API["API servers ×N<br/>(stateless)"]
     REC["Reconciler<br/><i>background job</i>"]
 
-    RL[("Redis<br/>rate-limit buckets")]
     PG[("Postgres<br/>submission_log<br/>submissions<br/>event_outbox")]
-    Q[("Redis + Sentinel<br/>BullMQ queue")]
+    Q[("Redis + Sentinel<br/>BullMQ queue<br/>rate-limit buckets")]
 
-    API -- "① rate limit" --> RL
+    API -- "① rate limit" --> Q
     API -- "② save PENDING" --> PG
     API -- "③ enqueue" --> Q
-    REC -. "⑨ query stuck rows<br/>(older than lease + grace)" .-> PG
+    REC -. "⑨ query stale rows<br/>(old PENDING, lease + grace expired)" .-> PG
     REC -. "re-enqueue" .-> Q
 
     Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
@@ -73,7 +72,7 @@ flowchart TB
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
     class NG,API entry
-    class RL,PG,Q,LBZ store
+    class PG,Q,LBZ store
     class W,REC,DBZ proc
     class K,LS,AN,V events
 ```
@@ -92,7 +91,7 @@ npx mmdc -i docs/architecture.mmd -o docs/architecture.png -s 2 -b white
 
 The numbers match the diagram.
 
-1. **Check rate limit.** The API runs an atomic Lua token-bucket check in Redis (per user, per IP, global).
+1. **Check rate limit.** The API checks the queue depth (global backpressure, `503`), then runs an atomic Lua token-bucket check in Redis per IP and per user (`429`) (§3.3).
 2. **Save as PENDING.** The API inserts a `PENDING` row into `submission_log`. The client's `Idempotency-Key` is stored with it, so a retried request returns the same submission instead of creating a second one. From this point on, the submission cannot be lost.
 3. **Enqueue.** The API adds a BullMQ job with `jobId = submission_log.id` and returns `202 { submissionId }`.
 4. **Pull job.** A worker takes the job from the queue.
@@ -118,6 +117,13 @@ The numbers match the diagram.
 
 **Alternatives considered:** A cloud load balancer or Kubernetes Ingress. Both are equivalent here; Nginx keeps the project runnable locally with Docker Compose.
 
+**As built (`infra/nginx/nginx.conf`):**
+- **Upstream name in a variable** (`set $api_backend http://api:3000; proxy_pass $api_backend;`) with Docker's DNS (`resolver 127.0.0.11 valid=5s`): Nginx resolves `api` at request time and spreads requests over every replica address, so `--scale api=N` and rebuilt containers need no reload. Spread measured even (200 / 198 / 202 over 600 requests).
+- **Why not an `upstream` block** (`server api:3000 resolve`, the first version): it also re-resolves at runtime, but more slowly. Three trials each: after recreating all 3 APIs, new replicas got traffic after 9.5 – 9.6 s with the block vs 3.9 – 4.0 s with the variable; after removing all APIs and creating new ones, 16.5 – 17.1 s vs 11.1 – 11.7 s, with a third as many `502`s (27 vs 81) in the window when no API existed. In one earlier rebuild the block kept a removed container's address for ~25 s.
+- **Given up with the variable form:** keepalive connections to the replicas (each proxied request opens a new TCP connection on the Docker network) and passive health-check memory (a dead address costs one `proxy_connect_timeout`, 500 ms, then the next replica is tried). Active health checks are an Nginx Plus feature either way.
+- `proxy_next_upstream error timeout non_idempotent`: when a replica dies, the request, `POST /api/submit` included, is resent to another one. Resending a POST is safe only because submits carry an `Idempotency-Key` (§3.2): if the dead replica had already saved the row, the resend returns the same `submissionId`. Measured: killing one of 3 replicas during 150 submits gave 150 × `202` (with both configs; with the variable form the slowest request took 0.5 s, one connect timeout).
+- The API sets `X-Served-By: <hostname>` and trusts one proxy hop (`TRUST_PROXY=1`) for the client address used by the per-IP limit.
+
 ---
 
 ### 3.2 API tier (Express, stateless)
@@ -134,7 +140,9 @@ The numbers match the diagram.
 ---
 
 ### 3.3 Distributed rate limiter (Redis + Lua token bucket)
-**What:** A token bucket per key, stored in Redis and updated by one Lua script so the check and the token deduction happen atomically.
+**What:** A token bucket per key, stored in Redis and updated by one Lua script (`src/api/rateLimit.lua`) so the check and the token deduction happen atomically. It guards `POST /api/submit` only: status polls are cheap reads and a client polls many submissions at once.
+
+**Where the buckets live:** in the same Sentinel-managed Redis as the queue, under `rl:*` keys, on a connection of their own with a `RATE_LIMIT_TIMEOUT_MS` (100 ms) command timeout and no offline queue. Bucket state is disposable (a lost bucket just starts full again), so a separate Redis would add a container without solving a real problem. The timeout matters more than the separation: without it, a frozen Redis would hang every submit instead of failing open.
 
 **Why distributed:** With 3 API replicas, a per-process limiter lets each user through at **3× the intended rate**. The counters have to live in shared storage, and the check has to be atomic so two replicas can't both spend the user's last token.
 
@@ -144,14 +152,16 @@ The numbers match the diagram.
 |---|---|---|
 | `rl:user:{user_id}` | 5 submissions/min, burst 3 | Fairness between contestants |
 | `rl:ip:{ip}` | 30 requests/min | Stops one client from faking many user IDs |
-| Global, tied to queue depth | Reject when waiting > threshold | **Backpressure:** return `429`/`503` with `Retry-After` instead of an unbounded backlog |
+| Global, tied to queue depth | `503` while waiting ≥ `QUEUE_MAX_WAITING` (1000) | **Backpressure:** reject with `Retry-After` instead of an unbounded backlog |
+
+Layers run in the order global → IP → user, so a request rejected by one layer spends no token in the next. Per-user and per-IP rejections are `429`; backpressure is `503` (the server is overloaded, not the client misbehaving). The waiting count (`getWaitingCount()`) is read at most once per second (`QUEUE_DEPTH_CACHE_MS`) and shared between concurrent requests. The bucket script uses Redis's clock (`TIME`), so clock skew between API replicas doesn't matter; it is loaded with `SCRIPT LOAD` and called with `EVALSHA`, reloading on `NOSCRIPT` (a freshly promoted primary may not have it). Behind Nginx the client address comes from `X-Forwarded-For` (Express `trust proxy` = 1 hop).
 
 **Algorithm choice:**
 - **Fixed window:** simple, but allows 2× bursts at the window boundary. Rejected.
 - **Sliding-window log:** exact, but stores one entry per request, so memory grows with traffic. Rejected.
 - **Token bucket:** O(1) memory per key, allows bounded bursts, one atomic Lua call. **Chosen.**
 
-**Failure mode:** If Redis is unreachable, per-user limits **fail open**: a contest shouldn't stop because the limiter is down. The global backpressure limit **fails closed**, to protect the workers.
+**Failure mode:** If Redis is unreachable, per-user and per-IP limits **fail open** within 100 ms: a contest shouldn't stop because the limiter is down. The global backpressure limit **fails closed**, to protect the workers, but not instantly: it keeps using the last known queue depth for `QUEUE_DEPTH_STALE_MS` (10 s), longer than a Sentinel failover (~6 s measured in Phase 2), and only then rejects with `503`. Without that window, every failover would turn submits into `503`s and undo §4.1's "Redis down at submit → still `202`" for short outages; a long outage still fails closed.
 
 **Response headers:** `X-RateLimit-Remaining` and `Retry-After`.
 
@@ -279,7 +289,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → `LeaseHeld`: the worker moves the job to BullMQ's delayed set until `lease_until` + 1 s. By then the holder has either finished (`DONE`) or its lease has expired (claimable). This uses no retry attempt: plain exponential backoff (5 + 10 + 20 + 40 = 75 s) would end before a 90 s lease and spend attempts meant for infrastructure errors, marking a healthy submission `FAILED`. Clock skew between a worker and Postgres only shifts when the retry happens; the claim itself decides with Postgres `now()`.
 
-   **Lease holder:** `worker_id` is `hostname:pid`, so leases taken by different worker processes on one machine are told apart.
+   **Lease holder:** `worker_id` is `hostname:pid:<random>`, chosen at start-up. The hostname and pid tell apart processes on different machines and on one machine; the random part tells apart a restarted container from the one that died, since it keeps both its hostname and (in a container) its pid. Without it, the restarted worker could release a lease it never took.
 
    **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 20 s). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
 
@@ -343,6 +353,8 @@ Kafka is used where it fits: fan-out of result events (§3.7).
      The container's `timeout` stays as the whole-run backstop.
 
      **Identical nodes, not any hardware.** CPU time removes the effect of load but not of core speed: the same test took 1.12 s of CPU on a performance core and 1.74 s on an efficiency core of the hybrid laptop CPU, and 2.40 s with another sandbox on the same physical core's second hardware thread. Like Codeforces or DMOJ, the design assumes identical worker nodes, and verdicts within a margin of the limit can differ between unlike machines. Opcode budgets (deterministic, but blind to C builtins) and hardware instruction counters (`perf_event_open`, blocked by Docker's default seccomp profile without extra capabilities, invariant #7) were considered and rejected. For reproducible local benchmarks, `SANDBOX_CPUSET` pins sandboxes to chosen CPUs (one per physical performance core); it is a local benchmark setting only.
+
+     **One sandbox per physical core, enforced at start-up** (`src/worker/capacity.ts`). Identical nodes aren't enough if a node runs more sandboxes than it has physical cores: sandboxes then share a core's hardware threads, and at 40 sandboxes on the 8-core laptop 7–10 of 500 submissions crossed the time limit (Phase 3). Each worker reads the physical cores from `/proc/cpuinfo` (distinct physical/core id pairs, not hardware threads; `NODE_PHYSICAL_CORES` overrides), asks the Docker daemon for the worker containers of its compose service on the machine, and ranks itself among them by container number. It starts only if `rank × WORKER_CONCURRENCY ≤ physical cores`. Ranking keeps the outcome stable: the lowest-numbered workers always fit, also after a restart, and only the workers beyond capacity refuse (scaling to 3 × 4 on 8 cores leaves 2 running). `WORKER_CONCURRENCY` defaults to 4. `ALLOW_CPU_OVERSUBSCRIPTION=1` starts anyway with a warning, for benchmarks that deliberately compare with earlier phases' 10 per worker.
    - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions. The worker logs the image ID at start-up and, when `JUDGE_IMAGE_ID` is set, refuses to start with any other image.
 
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
@@ -486,9 +498,10 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Client times out and retries a submit the server already accepted | Second identical request | `unique (user_id, idempotency_key)`: the insert is a no-op and returns the original `submissionId` | One submission, not two |
 | API crashes before saving to Postgres | Client gets an error | Client retries with the same idempotency key | Accepted on retry |
 | API crashes after saving (②) but before enqueueing (③) | Row is `PENDING`, no job exists | Reconciler finds the stale `PENDING` row and enqueues it | Judged, a couple of minutes late |
-| Redis (queue) down at submit | Enqueue fails or hangs | The API's queue connection fails a command after one retry, and the API waits at most `ENQUEUE_TIMEOUT_MS` (2 s) for the enqueue. The row is already saved, so it still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
+| Redis (queue) down at submit, briefly (< 10 s) | Enqueue fails or hangs | The API's queue connection fails a command after one retry, and the API waits at most `ENQUEUE_TIMEOUT_MS` (2 s) for the enqueue. The row is already saved, so it still returns `202`; the reconciler enqueues once Redis is back | Judged after Redis recovers |
 | Postgres down at submit | Can't save the row | API returns `503`; client retries with the same idempotency key | Nothing accepted that could be lost |
-| Rate-limiter Redis down | Can't read buckets | Per-user limits fail open; the global backpressure limit fails closed | Contest keeps running; workers stay protected |
+| Rate-limiter Redis down (same Sentinel Redis as the queue) | Can't read buckets or the queue depth | Per-user and per-IP limits fail open after at most 100 ms. The global limit uses the last known depth for 10 s (covers a failover), then fails closed with `503` | Short outage: still `202`. Long outage: `503` + `Retry-After`; nothing accepted that could be lost |
+| Queue backlog above `QUEUE_MAX_WAITING` | Workers can't keep up | Global layer answers `503` + `Retry-After` | Backlog stays bounded; clients retry with the same idempotency key |
 | One user spams | Their token bucket is empty | `429` + `Retry-After` | Other contestants unaffected |
 | Huge payload | Oversized body | `express.json` limit + code-length check → `413`/`400` | Rejected before touching storage |
 
@@ -560,9 +573,10 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 - **Postgres is the one component the design can't work around.** If it's down, the system pauses (safely) instead of degrading. Locally it's a single container with a named volume and a nightly `pg_dump`. The production step would be a streaming replica with automatic failover (e.g. Patroni), or a managed Postgres that allows replication slots.
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
-- **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
+- **While the rate-limiter's Redis is down**, per-user and per-IP limits aren't enforced (fail-open). The global limit still protects the workers: it trusts the last known queue depth for 10 s, then rejects new submits with `503`. Since the buckets share the queue's Sentinel Redis, a long Redis outage means `503`s rather than `202`s accepted for the reconciler.
+- **Backpressure overshoots by up to a second of traffic.** Each API replica caches the waiting count for 1 s, so the backlog can pass `QUEUE_MAX_WAITING` briefly (112–115 for a threshold of 100 at 20 submits/s).
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
-- **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). Scores (opcode counts) are unaffected.
+- **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). The same happens on one machine that runs more sandbox CPU than it has physical cores: with 4 workers × 10 sandboxes × 0.5 CPU on the 12-thread laptop, 10 of 500 submissions crossed the 1.5 s limit that they passed at 1–2 workers (`docs/benchmarks.md`, Phase 3). Workers now refuse to start beyond one sandbox per physical core (§3.6 rule 4), so this needs `ALLOW_CPU_OVERSUBSCRIPTION=1`. Mixed core types (the laptop's performance and efficiency cores) remain: the check counts cores, not their speed. Scores (opcode counts) are unaffected.
 - **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
 - **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 

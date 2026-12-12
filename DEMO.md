@@ -89,7 +89,7 @@ Set `name: judge` in `docker-compose.yml` so container names are predictable (`j
 ```bash
 docker compose up -d --scale api=3 --scale worker=4
 docker compose ps                                  # everything "running"/"healthy"
-curl -s localhost:8080/health                      # through Nginx
+curl -s localhost:8080/healthz                     # through Nginx
 curl -s localhost:8083/connectors/judge-outbox/status | jq .connector.state   # "RUNNING"
 ```
 
@@ -189,12 +189,7 @@ docker start judge-kafka
 ### Step 7 — Rate limiting holds across replicas (30 s)
 
 ```bash
-for i in $(seq 1 20); do
-  curl -s -o /dev/null -w "%{http_code} %header{x-served-by}\n" \
-    -X POST localhost:8080/api/submit -H 'Content-Type: application/json' \
-    -H "Idempotency-Key: $(uuidgen)" \
-    -d '{"user_id":"demo-spammer","problemId":"top-k-frequent","language":"python","code":"def topKFrequent(nums,k): return []"}'
-done | sort | uniq -c
+scripts/rate-limit-burst.sh 20     # 20 submits from one (random, numeric) user id, through Nginx
 ```
 
 **Show:** the accepted count equals the bucket size (e.g. 3 × `202`, 17 × `429`), and the requests landed on all 3 API replicas.

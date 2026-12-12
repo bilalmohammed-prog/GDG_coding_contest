@@ -45,14 +45,21 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `sentinel-1/2/3` | `redis:7` | none (26379 inside) | Sentinel, master name `judge-primary`, quorum 2, 5 s down-after (`infra/redis/sentinel.conf`) |
 | `migrate` | `judge-app` | none | One-shot: applies `migrations/*.sql`, exits 0 |
 | `judge-image` | `contest-judge` | none | Build-only: builds the sandbox image, exits 0 |
-| `api` | `judge-app` | `0.0.0.0:8080` → `3000` | HTTP API |
+| `nginx` | `nginx:1.28-alpine` | `0.0.0.0:8080` → `80` | Entry point: round-robin over the `api` replicas (`infra/nginx/nginx.conf`) |
+| `api` | `judge-app` | none (3000 inside, reached through `nginx`) | HTTP API; scale with `--scale api=N` |
 | `worker` | `judge-app` | none | Judges submissions in Docker sandboxes |
 | `reconciler` | `judge-app` | none | Re-queues lost / stuck submissions, gives up at the attempts cap |
 
-Postgres and Redis are bound to `127.0.0.1` only. The API on 8080 listens on all interfaces.
+Postgres and Redis are bound to `127.0.0.1` only. Nginx on 8080 listens on all interfaces.
+Every API response carries `X-Served-By: <container hostname>`.
 
 Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
-api, worker, reconciler (the worker also waits for `judge-image`).
+api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
+
+**Replicas.** `WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4` (4 workers × 2 sandboxes = this laptop's 8 physical cores; with more, the extra workers refuse to start and log why). Nginx re-resolves
+`api` at request time (cached 5 s), so scaling up or down, or rebuilding the api
+containers, needs no Nginx restart: new replicas get traffic within ~4 s. A replica killed with
+`docker kill` stays down (Docker treats it as a manual stop) until `docker start`.
 
 **Who is primary.** The compose names are only the starting roles. After a failover
 (`scripts/chaos/kill-redis-primary.sh`), ask Sentinel:
@@ -112,6 +119,13 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `REDIS_SENTINELS` | empty | `sentinel-1:26379,sentinel-2:26379,sentinel-3:26379` | Sentinel mode: ask these for the current primary |
 | `REDIS_SENTINEL_NAME` | `judge-primary` | `judge-primary` | Sentinel master name |
 | `ENQUEUE_TIMEOUT_MS` | `2000` | | Longest the API waits for an enqueue; after that it answers `202` anyway (the reconciler re-queues) |
+| `TRUST_PROXY` | `0` | `1` (api) | Proxy hops Express trusts for the client address (`X-Forwarded-For` from Nginx) |
+| `RATE_LIMIT_USER_PER_MIN` / `RATE_LIMIT_USER_BURST` | `5` / `3` | `${…:-5}` / `${…:-3}` (api) | Per-user token bucket on `POST /api/submit` (refill per minute / bucket size). `0` per minute turns it off |
+| `RATE_LIMIT_IP_PER_MIN` / `RATE_LIMIT_IP_BURST` | `30` / `30` | `${…:-30}` (api) | Per-IP bucket. **Load tests send everything from one IP: raise both** (e.g. `100000`) |
+| `RATE_LIMIT_TIMEOUT_MS` | `100` | | Limiter Redis calls give up after this and fail open |
+| `QUEUE_MAX_WAITING` | `1000` | `${QUEUE_MAX_WAITING:-1000}` (api) | Global backpressure: `503` while BullMQ's waiting count is at or above it. `0` turns it off |
+| `QUEUE_DEPTH_CACHE_MS` / `QUEUE_DEPTH_STALE_MS` | `1000` / `10000` | | Waiting count read at most once per cache period; trusted for the stale period while Redis is unreachable, then fail closed |
+| `BACKPRESSURE_RETRY_AFTER_SECONDS` | `5` | | `Retry-After` on backpressure `503`s |
 | `FAULT_SKIP_ENQUEUE` | `0` | `${FAULT_SKIP_ENQUEUE:-0}` (api) | **Dev/test only.** Fraction (0–1) of submits whose enqueue the API skips, to exercise the reconciler |
 | `RECONCILER_INTERVAL_SECONDS` | `30` | `${…:-30}` | Time between reconciler passes |
 | `RECONCILER_PENDING_AGE_SECONDS` | `120` | `${…:-120}` | A `PENDING` row unchanged this long is checked against BullMQ |
@@ -123,7 +137,9 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `MAX_CODE_LENGTH` | `50000` | | API rejects longer code with `413` |
 | `JOB_ATTEMPTS` | `5` | | BullMQ attempts per job (infrastructure errors only; verdicts aren't retried) |
 | `JOB_BACKOFF_MS` | `5000` | | First retry delay, doubled each attempt |
-| `WORKER_CONCURRENCY` | `10` | `${WORKER_CONCURRENCY:-10}` | Parallel jobs per worker |
+| `WORKER_CONCURRENCY` | `4` | `${WORKER_CONCURRENCY:-4}` | Parallel jobs (sandboxes) per worker. All workers' sandboxes on a machine must fit its physical cores, or the extra workers refuse to start: on this laptop (8 cores) 2 × 4 or 4 × 2 |
+| `NODE_PHYSICAL_CORES` | `0` (detect) | `${NODE_PHYSICAL_CORES:-0}` | Physical cores for that check; 0 reads `/proc/cpuinfo` |
+| `ALLOW_CPU_OVERSUBSCRIPTION` | `0` | `${ALLOW_CPU_OVERSUBSCRIPTION:-0}` | **Benchmarks only.** Start even with more sandboxes than physical cores (warns). Needed to repeat the Phase 0–3 runs at 10 per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
 | `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
@@ -140,7 +156,7 @@ Compose-only (picks the host ports):
 |---|---|---|
 | `POSTGRES_HOST_PORT` | `5432` | `5433` |
 | `REDIS_HOST_PORT` | `6379` | `6380` |
-| `API_HOST_PORT` | `8080` | `8080` |
+| `API_HOST_PORT` | `8080` | `8080` (Nginx) |
 
 Host-side tools:
 
@@ -182,6 +198,19 @@ user can't write there. Give it its own folder: `JOB_DIR=/tmp/judge-jobs-dev npm
 docker compose logs -f worker                  # follow worker logs
 docker compose up -d --build worker api        # rebuild after code changes (keep the export!)
 python load_test.py --url http://localhost:8080
+
+# Load tests send everything from one IP: raise the per-IP limit first (Phase 3)
+export RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000
+export WORKER_CONCURRENCY=2                                  # 4 workers x 2 = 8 physical cores
+docker compose up -d --scale api=3 --scale worker=4          # keep the scale on every `up`
+python load_test.py --quiet -n 500                           # burst; per-replica spread at the end
+python load_test.py --quiet --rate 20 --duration 60          # constant arrival rate
+QUEUE_MAX_WAITING=100 docker compose up -d --scale api=3 --scale worker=1   # see backpressure 503s
+scripts/rate-limit-burst.sh 20                               # 1 user: expect 3 x 202, 17 x 429
+npm run bench:ratelimit                                      # limiter cost per request (REDIS_URL)
+# Submit path only, no judging: throwaway bench-* queue, workers + reconciler stopped,
+# cleans up and restores the stack on exit. Prints the submission count first.
+scripts/bench-submit.sh S5 nginx 3 on 200 3                  # label, direct|nginx, APIs, limiter on|off, n, runs
 docker compose logs -f reconciler sentinel-1     # recovery and failover events
 
 # Chaos (Phase 2), each while a load test runs; then `npm run verify`

@@ -6,7 +6,7 @@ describe('loadConfig', () => {
     const c = loadConfig({});
     expect(c.port).toBe(3000);
     expect(c.redisUrl).toBe('redis://localhost:6379');
-    expect(c.workerConcurrency).toBe(10);
+    expect(c.workerConcurrency).toBe(4);
     expect(c.containerTimeoutSeconds).toBe(30);
     expect(c.jobDir).toBe('/tmp/judge-jobs');
   });
@@ -63,5 +63,35 @@ describe('loadConfig: Phase 2 settings', () => {
   it('accepts FAULT_SKIP_ENQUEUE only as a fraction', () => {
     expect(loadConfig({ FAULT_SKIP_ENQUEUE: '0.1' }).faultSkipEnqueue).toBe(0.1);
     expect(() => loadConfig({ FAULT_SKIP_ENQUEUE: '10' })).toThrow(/FAULT_SKIP_ENQUEUE/);
+  });
+});
+
+describe('loadConfig: Phase 3 settings', () => {
+  it('trusts no proxy unless TRUST_PROXY is set (compose sets 1, behind Nginx)', () => {
+    expect(loadConfig({}).trustProxy).toBe(0);
+    expect(loadConfig({ TRUST_PROXY: '1' }).trustProxy).toBe(1);
+  });
+
+  it('rate-limit defaults follow ARCHITECTURE.md §3.3', () => {
+    const c = loadConfig({});
+    expect([c.rateLimitUserPerMin, c.rateLimitUserBurst]).toEqual([5, 3]);
+    expect([c.rateLimitIpPerMin, c.rateLimitIpBurst]).toEqual([30, 30]);
+    expect(c.queueMaxWaiting).toBe(1000);
+    expect(c.queueDepthCacheMs).toBe(1000);
+  });
+
+  it('trusts a stale queue depth for longer than a Sentinel failover (~6 s)', () => {
+    expect(loadConfig({}).queueDepthStaleMs).toBeGreaterThan(6_000);
+  });
+});
+
+describe('loadConfig: node capacity', () => {
+  it('detects cores by default and never allows oversubscription unless asked', () => {
+    const c = loadConfig({});
+    expect(c.nodePhysicalCores).toBe(0);
+    expect(c.allowCpuOversubscription).toBe(false);
+    expect(loadConfig({ ALLOW_CPU_OVERSUBSCRIPTION: '1' }).allowCpuOversubscription).toBe(true);
+    expect(loadConfig({ ALLOW_CPU_OVERSUBSCRIPTION: 'true' }).allowCpuOversubscription).toBe(true);
+    expect(() => loadConfig({ ALLOW_CPU_OVERSUBSCRIPTION: 'yes' })).toThrow(/ALLOW_CPU_OVERSUBSCRIPTION/);
   });
 });

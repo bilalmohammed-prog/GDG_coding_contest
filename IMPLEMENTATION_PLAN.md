@@ -210,29 +210,34 @@ Dockerfile.judge
 ### Tasks
 
 **3.1 Replicas behind Nginx**
-- [ ] `infra/nginx/nginx.conf`: an upstream over `api` replicas (Docker DNS), round-robin, `client_max_body_size`, health check.
-- [ ] `X-Served-By: <hostname>` response header in the API.
-- [ ] Confirm nothing in the API or worker keeps local state that breaks with replicas, such as in-memory caches or local files outside `JOB_DIR`.
-- [ ] `docker compose up --scale api=3 --scale worker=4` works.
+- [x] `infra/nginx/nginx.conf`: requests spread over the `api` replicas (Docker DNS, upstream name in a variable so it is resolved at request time: scaling and rebuilds need no reload; measured faster than an `upstream … resolve` block), `client_max_body_size`, passive health check, POST retry on the next replica (safe thanks to the idempotency key).
+- [x] `X-Served-By: <hostname>` response header in the API; the status endpoint returns `judgedBy` (`worker_id`).
+- [x] Confirm nothing in the API or worker keeps local state that breaks with replicas, such as in-memory caches or local files outside `JOB_DIR`. Checked: the API keeps only its Postgres pool and Redis connection; the worker writes only `JOB_DIR/job_<submission id>`, unique per submission, so workers sharing the host directory never collide. The reconciler already uses an advisory lock.
+- [x] `docker compose up --scale api=3 --scale worker=4` works. Requests split 10/10/10 over 3 APIs; 150 submits judged 38/38/38/36 over 4 workers; killing an API mid-loop gave 150/150 `202`.
+- [x] Workers refuse to start beyond one sandbox per physical core (`src/worker/capacity.ts`): physical cores from `/proc/cpuinfo`, workers on the machine from the Docker daemon, ranked by container number so the first ones always fit and only the extra ones refuse (also after a restart). `WORKER_CONCURRENCY` default 10 → 4; `ALLOW_CPU_OVERSUBSCRIPTION=1` for benchmarks. Added after the scaling benchmark showed oversubscription flips verdicts.
+- [x] Worker ID gets a random part at start-up (`hostname:pid:random`). Carried over from Phase 2: in a container the pid is always 1 and a restarted container keeps its hostname, so a restarted worker was named like the dead one.
 
 **3.2 Distributed rate limiter** (§3.3)
-- [ ] `src/api/rateLimit.lua`: token bucket (`HMGET` tokens/timestamp, refill, take, `HSET` + `PEXPIRE`), loaded once with `SCRIPT LOAD` / `EVALSHA`.
-- [ ] Express middleware with three layers:
+- [x] `src/api/rateLimit.lua`: token bucket (`HMGET` tokens/timestamp, refill, take, `HSET` + `PEXPIRE`), loaded once with `SCRIPT LOAD` / `EVALSHA` (reload on `NOSCRIPT` after a failover). Uses Redis `TIME`, so API clock skew doesn't matter.
+- [x] Express middleware with three layers (`src/api/rateLimit.ts`, on `POST /api/submit` only):
   - per user
   - per IP
   - global backpressure from queue depth (`getWaitingCount()`, cached for 1 s, so you don't run a Redis call per request)
-- [ ] Fail open for the per-user and per-IP layers, fail closed for the global one. Send `Retry-After` and `X-RateLimit-Remaining` headers.
-- [ ] Unit tests for the Lua script against a real Redis: burst, refill, two concurrent callers taking the last token.
+- [x] Fail open for the per-user and per-IP layers, fail closed for the global one. Send `Retry-After` and `X-RateLimit-Remaining` headers. Decided while planning: the global layer keeps the last known depth for 10 s (longer than a Sentinel failover) before failing closed, so short Redis outages keep §4.1's `202`; buckets share the Sentinel Redis (`rl:*`) on a 100 ms-timeout connection (`ARCHITECTURE.md` §3.3, diagram updated).
+- [x] Tests against a real Redis (`tests/integration/rateLimit.test.ts`): burst, refill, cap, TTL, 100 concurrent callers over 5 connections taking exactly `capacity` tokens, `NOSCRIPT` reload; middleware: per-user and per-IP `429` with headers, `503` backpressure spending no tokens, fail open on an unreachable Redis, fail closed after the stale window. `tests/unit/rateLimit.test.ts`: depth cache, single-flight, stale window, timeout.
 
 **3.3 Load testing at scale**
-- [ ] `load_test.py`:
-  - `--rate` and `--duration` flags
+- [x] `load_test.py`:
+  - `--rate` and `--duration` flags (open model: fixed send schedule), plus `--users`
   - per-replica summary from `X-Served-By` / `judgedBy`
-  - status-code breakdown (`202` / `429` / `503`)
-  - optionally, a k6 script for constant-arrival-rate tests
-- [ ] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit.
+  - status-code breakdown (`202` / `429` / `503`); rejections are counted apart from errors and not polled
+  - optionally, a k6 script for constant-arrival-rate tests: **skipped**, `--rate` covers it
+- [x] `scripts/rate-limit-burst.sh` (exit check and `DEMO.md` step 7) and `npm run bench:ratelimit` (limiter cost per request).
+- [x] Submit-path investigation: `load_test.py` was the bottleneck (one process, pool of 200: 500 at once = 158 req/s); it now caps requests in flight at the pool size (~800 – 880 req/s) and has `--submit-only`. `scripts/bench-submit.sh` + `bench-cleanup.ts` run submit-only benchmarks on a throwaway `bench-*` queue and clean up. Nginx + 3 APIs + the limiter cost ~5 – 10% submit throughput at saturation vs direct to one API (n = 200, 3 runs each; cause not separated). Open: occasional ~1.5 s stalls in bursts of 500 (recorded in `docs/benchmarks.md`; per-hop timing in Phase 5).
+- [x] Scaling benchmark: 1 → 2 → 4 workers. Record throughput and p95, and note where the laptop's CPU becomes the limit. 211 → 282 → 291 verdicts/min; the CPU is the limit from 2 workers. At 4 workers, oversubscribed sandboxes flipped 10 near-limit verdicts (recorded in `docs/benchmarks.md`, `ARCHITECTURE.md` §4.7).
 
 ### Exit criteria
+Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`, Phase 3 "Final verification").
 - Requests are spread over all API replicas, and jobs over all workers (from the load-test summary).
 - The 20-requests-from-one-user test accepts exactly the bucket size across 3 replicas.
 - When the queue is above the threshold, new submits get `429`/`503` instead of growing the backlog.
@@ -282,6 +287,8 @@ Dockerfile.judge
 **Goal:** the distribution and the recovery are visible on screen and provable by a script. This is `DEMO.md` Part A.
 
 ### Tasks
+
+- [ ] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue).
 
 **5.1 Metrics**
 - [ ] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
