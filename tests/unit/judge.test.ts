@@ -4,7 +4,7 @@ import { topKFrequentProblem } from '../../src/problems/topKFrequent.js';
 import { ALL_PASSED_BONUS, buildDockerArgs, classifySandboxRun, EXIT_MARKER, scoreDriverResults } from '../../src/worker/judge.js';
 import type { DriverTestResult, SandboxRun } from '../../src/worker/judge.js';
 import { InfraError } from '../../src/worker/errors.js';
-import { buildDriverScript } from '../../src/worker/driver.py.js';
+import { buildDriverScript, cpuRlimit } from '../../src/worker/driver.py.js';
 
 // A tiny problem so scores are easy to compute by hand:
 // reference = 100 instructions, answer = double the input.
@@ -24,20 +24,20 @@ const pass = (output: number, instructions: number): DriverTestResult => ({ ok: 
 
 describe('scoreDriverResults', () => {
   it('all pass at or under the reference: 1 point each + bonus', () => {
-    const r = scoreDriverResults(doubler, [pass(2, 50), pass(4, 100), pass(6, 10)], 3);
+    const r = scoreDriverResults(doubler, [pass(2, 50), pass(4, 100), pass(6, 10)], 1500);
     expect(r).toEqual({ status: 'ACCEPTED', score: 3 + ALL_PASSED_BONUS, instructions: 160, error: '' });
   });
 
   it('slower than the reference scores reference/actual per test, rounded to 2 dp', () => {
     // 100/200 + 100/300 + 100/400 = 0.5 + 0.3333 + 0.25 = 1.0833 -> +10 -> 11.08
-    const r = scoreDriverResults(doubler, [pass(2, 200), pass(4, 300), pass(6, 400)], 3);
+    const r = scoreDriverResults(doubler, [pass(2, 200), pass(4, 300), pass(6, 400)], 1500);
     expect(r.status).toBe('ACCEPTED');
     expect(r.score).toBe(11.08);
     expect(r.instructions).toBe(900);
   });
 
   it('some pass: WRONG_ANSWER, partial score, no bonus, first failure reported', () => {
-    const r = scoreDriverResults(doubler, [pass(2, 100), pass(5, 100), { ok: false, error: 'ZeroDivisionError: x', instructions: 3 }], 3);
+    const r = scoreDriverResults(doubler, [pass(2, 100), pass(5, 100), { ok: false, error: 'ZeroDivisionError: x', instructions: 3 }], 1500);
     expect(r).toEqual({ status: 'WRONG_ANSWER', score: 1, instructions: 100, error: 'Wrong answer on test case 2' });
   });
 
@@ -46,31 +46,31 @@ describe('scoreDriverResults', () => {
       { ok: false, error: 'TIME_LIMIT_EXCEEDED', instructions: 999 },
       { ok: false, error: 'ValueError: bad', instructions: 1 },
       pass(0, 1),
-    ], 3);
+    ], 1500);
     expect(r.status).toBe('TIME_LIMIT_EXCEEDED');
     expect(r.score).toBe(0);
-    expect(r.error).toBe('Time Limit Exceeded on test case 1 (3.0s limit reached)');
+    expect(r.error).toBe('Time Limit Exceeded on test case 1 (1.5s CPU limit)');
   });
 
   it('runtime error on the first test', () => {
-    const r = scoreDriverResults(doubler, [{ ok: false, error: 'ValueError: bad', instructions: 1 }], 3);
+    const r = scoreDriverResults(doubler, [{ ok: false, error: 'ValueError: bad', instructions: 1 }], 1500);
     expect(r.status).toBe('RUNTIME_ERROR');
     expect(r.error).toBe('Runtime error on test case 1: ValueError: bad');
   });
 
   it('missing results (driver died) fail only those tests', () => {
-    const r = scoreDriverResults(doubler, [pass(2, 100)], 3);
+    const r = scoreDriverResults(doubler, [pass(2, 100)], 1500);
     expect(r).toMatchObject({ status: 'WRONG_ANSWER', score: 1, error: 'Missing result for test case 2' });
   });
 
   it('invalid output shape is a wrong answer', () => {
-    const r = scoreDriverResults(doubler, [{ ok: true, output: 'two', instructions: 1 }], 3);
+    const r = scoreDriverResults(doubler, [{ ok: true, output: 'two', instructions: 1 }], 1500);
     expect(r.status).toBe('WRONG_ANSWER');
     expect(r.error).toBe('Invalid output on test case 1: not a number');
   });
 
   it('0 instructions caps at 1 point (ratio is Infinity)', () => {
-    const r = scoreDriverResults(doubler, [pass(2, 0), pass(4, 0), pass(6, 0)], 3);
+    const r = scoreDriverResults(doubler, [pass(2, 0), pass(4, 0), pass(6, 0)], 1500);
     expect(r.score).toBe(3 + ALL_PASSED_BONUS);
   });
 
@@ -80,7 +80,7 @@ describe('scoreDriverResults', () => {
       output: topKFrequentProblem.getExpectedAnswer!(tc),
       instructions: 1,
     }));
-    const r = scoreDriverResults(topKFrequentProblem, results, 3);
+    const r = scoreDriverResults(topKFrequentProblem, results, 1500);
     expect(r.status).toBe('ACCEPTED');
     expect(r.score).toBe(topKFrequentProblem.testCases.length + ALL_PASSED_BONUS);
   });
@@ -94,7 +94,7 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
     containerTimeoutSeconds: 30,
   });
 
-  it.each(['--network=none', '--read-only', '--memory=128m', '--pids-limit=20', '--cpus=0.5', '--rm'])(
+  it.each(['--network=none', '--user=65534:65534', '--read-only', '--memory=128m', '--pids-limit=20', '--cpus=0.5', '--rm'])(
     'includes %s',
     (flag) => expect(args).toContain(flag),
   );
@@ -121,11 +121,29 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
 });
 
 describe('buildDriverScript', () => {
-  it('embeds the code, entry function and per-test alarm', () => {
-    const s = buildDriverScript('def f(x):\n    return x', 'f', 3);
+  const s = buildDriverScript('def f(x):\n    return x', 'f', { testCpuLimitMs: 1500, testCount: 7 });
+
+  it('embeds the code and entry function', () => {
     expect(s).toContain('def f(x):\n    return x');
     expect(s).toContain('output = f(**test)');
-    expect(s).toContain('signal.alarm(3)');
+  });
+
+  it('uses a CPU-time timer with a 1.2x grace, not SIGALRM', () => {
+    expect(s).toContain('signal.setitimer(signal.ITIMER_PROF, 1.7999999999999998, 0.5)'.replace('1.7999999999999998', String(1.5 * 1.2)));
+    expect(s).toContain('if __cpu_seconds() - started > 1.5:');
+    expect(s).not.toMatch(/SIGALRM|signal\.alarm/);
+  });
+
+  it('caps the whole run with RLIMIT_CPU and blocks fork, before the contestant code', () => {
+    const { soft, hard } = cpuRlimit({ testCpuLimitMs: 1500, testCount: 7 });
+    expect({ soft, hard }).toEqual({ soft: 14, hard: 16 }); // ceil(7 * 1.5 * 1.2) + 1
+    const rlimit = s.indexOf(`resource.setrlimit(resource.RLIMIT_CPU, (${soft}, ${hard}))`);
+    const nproc = s.indexOf('resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))');
+    const code = s.indexOf('def f(x):');
+    expect(rlimit).toBeGreaterThan(-1);
+    expect(nproc).toBeGreaterThan(-1);
+    expect(rlimit).toBeLessThan(code);
+    expect(nproc).toBeLessThan(code);
   });
 });
 
@@ -148,9 +166,10 @@ describe('classifySandboxRun: verdict vs. InfraError (CLAUDE.md #6)', () => {
     expect(classifySandboxRun(ran(125), 30)).toMatchObject({ kind: 'verdict', status: 'RUNTIME_ERROR' });
   });
 
-  it('timeout (124): TIME_LIMIT_EXCEEDED; OOM kill (137): RUNTIME_ERROR', () => {
+  it('timeout (124) and whole-run CPU rlimit (152): TLE; SIGKILL (137): RUNTIME_ERROR', () => {
     expect(classifySandboxRun(ran(124), 30)).toMatchObject({ status: 'TIME_LIMIT_EXCEEDED', error: 'Container exceeded 30s overall limit' });
     expect(classifySandboxRun(ran(137), 30)).toMatchObject({ status: 'RUNTIME_ERROR', error: expect.stringMatching(/memory/) });
+    expect(classifySandboxRun(ran(152), 30)).toMatchObject({ status: 'TIME_LIMIT_EXCEEDED', error: expect.stringMatching(/CPU time limit/) });
   });
 
   it('output over the buffer limit: a verdict, not a retry', () => {

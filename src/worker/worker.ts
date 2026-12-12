@@ -4,7 +4,9 @@
 // every state change, goes through Postgres (claim_submission / commit_result /
 // release_submission / mark_failed). Workers never write submissions or
 // event_outbox directly (CLAUDE.md invariant #3).
+import { execFile } from 'node:child_process';
 import os from 'node:os';
+import util from 'node:util';
 import { UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
 import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
@@ -25,6 +27,25 @@ if (config.leaseSeconds <= config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS
   );
   process.exit(1);
 }
+
+// Record which judge image this worker uses; with JUDGE_IMAGE_ID set, refuse to
+// judge with any other (ARCHITECTURE.md §3.6 rule 4).
+async function checkJudgeImage(): Promise<void> {
+  let id: string;
+  try {
+    const { stdout } = await util.promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', config.judgeImage]);
+    id = stdout.trim();
+  } catch (err) {
+    console.error(`[worker] cannot inspect judge image ${config.judgeImage}: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  if (config.judgeImageId && id !== config.judgeImageId) {
+    console.error(`[worker] judge image ${config.judgeImage} is ${id}, expected JUDGE_IMAGE_ID=${config.judgeImageId}`);
+    process.exit(1);
+  }
+  console.log(`[worker] judge image ${config.judgeImage} = ${id}`);
+}
+await checkJudgeImage();
 
 // One process per container, so hostname:pid names the lease holder.
 export const WORKER_ID = `${os.hostname()}:${process.pid}`;

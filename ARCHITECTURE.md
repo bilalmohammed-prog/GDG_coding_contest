@@ -332,8 +332,14 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
 4. **Deterministic judging across nodes.**
    - Scores are opcode counts (`sys.settrace`), so they don't depend on hardware.
-   - Time limits use **CPU time** (`ITIMER_VIRTUAL` / `RLIMIT_CPU`) rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts.
-   - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions.
+   - Time limits use **CPU time** rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts. All tests run in one process, so the driver:
+     - **judges** each test by its measured CPU time (`ru_utime + ru_stime` from `getrusage` around the call) against the exact limit (`TEST_CPU_LIMIT_MS`, default 1.5 s: what the old 3 s wall-clock limit gave at `--cpus=0.5` on an idle machine);
+     - **stops** a test with `ITIMER_PROF` (user + system time, unlike `ITIMER_VIRTUAL`) at 1.2× the limit, re-firing every 0.5 s, so noise near the limit doesn't decide the verdict;
+     - **enforces** a whole-run budget with `RLIMIT_CPU`, because submitted code can catch or disarm the timer but can't raise the hard rlimit: the kernel kills it;
+     - **blocks fork** with `RLIMIT_NPROC = 0`, so work can't move into a child process that neither the CPU measurement nor the opcode counter sees. Root ignores `RLIMIT_NPROC`, so the sandbox runs as `--user=65534:65534`.
+
+     The container's wall-clock `timeout` stays as the backstop for code that sleeps or blocks.
+   - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions. The worker logs the image ID at start-up and, when `JUDGE_IMAGE_ID` is set, refuses to start with any other image.
 
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
 
@@ -553,6 +559,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally well under a second. The status endpoint reads Postgres and is always current.
 - **While the rate-limiter's Redis is down**, per-user limits aren't enforced (fail-open). The global limit still protects the workers.
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
+- **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
 - **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 
 ---

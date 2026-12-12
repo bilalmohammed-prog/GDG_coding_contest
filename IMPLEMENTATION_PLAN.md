@@ -151,8 +151,8 @@ Dockerfile.judge
 - [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
-- [ ] Per-test time limit uses CPU time: `signal.setitimer(signal.ITIMER_VIRTUAL, …)` with a `SIGVTALRM` handler, replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
-- [ ] Judge image pinned by digest (done in 0.4); record the digest in config.
+- [ ] Per-test time limit uses CPU time: `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork; replacing `signal.alarm`. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
+- [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**
 - [ ] **Concurrency test:** fire 50 submissions for the same user with different scores in parallel. The final `submissions` row must equal the best one.
@@ -315,6 +315,7 @@ Dockerfile.judge
 
 - [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
 - [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
+- [ ] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change.
 - [ ] **Second machine for the demo:** extra workers joined over Tailscale (`DEMO.md` Part F).
 
 ---

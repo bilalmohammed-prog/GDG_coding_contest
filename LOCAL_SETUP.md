@@ -93,10 +93,11 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `JOB_BACKOFF_MS` | `5000` | | First retry delay, doubled each attempt |
 | `WORKER_CONCURRENCY` | `10` | `${WORKER_CONCURRENCY:-10}` | Parallel jobs per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
-| `TEST_TIME_LIMIT_SECONDS` | `3` | | Per-test-case limit (SIGALRM in the sandbox) |
+| `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
 | `JUDGE_IMAGE` | `contest-judge` | | Sandbox image name |
+| `JUDGE_IMAGE_ID` | empty | | Expected image ID (`sha256:…`); if set, the worker refuses to start with a different image |
 | `MIGRATIONS_DIR` | `migrations` | | Where `migrate` finds SQL files |
 
 Compose-only (picks the host ports):

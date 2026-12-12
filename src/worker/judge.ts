@@ -58,6 +58,8 @@ export function buildDockerArgs(opts: {
     '--cpus=0.5',
     '--pids-limit=20',
     '--network=none',
+    // Non-root: RLIMIT_NPROC (no fork, set by the driver) is ignored for root.
+    '--user=65534:65534',
     '--read-only',
     '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
     '-e', 'PYTHONHASHSEED=0',
@@ -78,7 +80,8 @@ export type SandboxOutcome =
   | { kind: 'output'; stdout: string }
   | { kind: 'verdict'; status: Verdict; error: string };
 
-const MEMORY_EXIT = 137; // SIGKILL: the kernel OOM killer at --memory
+const KILLED_EXIT = 137; // SIGKILL: OOM killer at --memory, or the RLIMIT_CPU hard limit
+const CPU_RLIMIT_EXIT = 152; // SIGXCPU: the whole-run RLIMIT_CPU soft limit
 const TIMEOUT_EXIT = 124; // coreutils `timeout` fired
 
 // Classify a sandbox run. Throws InfraError for anything that is the judge's
@@ -108,8 +111,11 @@ export function classifySandboxRun(run: SandboxRun, containerTimeoutSeconds: num
   if (exitCode === TIMEOUT_EXIT) {
     return { kind: 'verdict', status: 'TIME_LIMIT_EXCEEDED', error: `Container exceeded ${containerTimeoutSeconds}s overall limit` };
   }
-  if (exitCode === MEMORY_EXIT) {
-    return { kind: 'verdict', status: 'RUNTIME_ERROR', error: 'Killed (memory limit of 128 MiB exceeded)' };
+  if (exitCode === CPU_RLIMIT_EXIT) {
+    return { kind: 'verdict', status: 'TIME_LIMIT_EXCEEDED', error: 'CPU time limit for the whole run exceeded' };
+  }
+  if (exitCode === KILLED_EXIT) {
+    return { kind: 'verdict', status: 'RUNTIME_ERROR', error: 'Killed (memory limit of 128 MiB or CPU limit exceeded)' };
   }
   return { kind: 'verdict', status: 'RUNTIME_ERROR', error: stderr || run.stdout.trim() || `Exited with status ${exitCode}` };
 }
@@ -126,7 +132,7 @@ export function classifySandboxRun(run: SandboxRun, containerTimeoutSeconds: num
 export function scoreDriverResults(
   problem: ProblemModule,
   driverResults: DriverTestResult[],
-  testTimeLimitSeconds: number,
+  testCpuLimitMs: number,
 ): Pick<JudgeResult, 'status' | 'score' | 'instructions' | 'error'> {
   let totalInstructions = 0;
   let scoreAccumulated = 0;
@@ -144,7 +150,7 @@ export function scoreDriverResults(
 
     if (!testResult.ok) {
       firstFailure ??= testResult.error === 'TIME_LIMIT_EXCEEDED'
-        ? { status: 'TIME_LIMIT_EXCEEDED', message: `Time Limit Exceeded on test case ${i + 1} (${testTimeLimitSeconds}.0s limit reached)` }
+        ? { status: 'TIME_LIMIT_EXCEEDED', message: `Time Limit Exceeded on test case ${i + 1} (${testCpuLimitMs / 1000}s CPU limit)` }
         : { status: 'RUNTIME_ERROR', message: `Runtime error on test case ${i + 1}: ${testResult.error}` };
       continue;
     }
@@ -217,7 +223,10 @@ export async function judgeSubmission(
   try {
     try {
       await fs.mkdir(jobDir, { recursive: true });
-      await fs.writeFile(solutionPath, buildDriverScript(sub.code, sub.problem.entryFunctionName, config.testTimeLimitSeconds));
+      await fs.writeFile(solutionPath, buildDriverScript(sub.code, sub.problem.entryFunctionName, {
+        testCpuLimitMs: config.testCpuLimitMs,
+        testCount: sub.problem.testCases.length,
+      }));
       await fs.writeFile(testsPath, JSON.stringify(sub.problem.testCases));
     } catch (err) {
       throw new InfraError(`Could not write job files to ${jobDir}: ${(err as Error).message}`, { cause: err });
@@ -244,7 +253,7 @@ export async function judgeSubmission(
       return { status: 'RUNTIME_ERROR', output: '', error: `Malformed driver output: ${(err as Error).message}`, instructions: 0, score: 0 };
     }
 
-    return { output: '', ...scoreDriverResults(sub.problem, driverResults, config.testTimeLimitSeconds) };
+    return { output: '', ...scoreDriverResults(sub.problem, driverResults, config.testCpuLimitMs) };
   } finally {
     await fs.rm(jobDir, { recursive: true, force: true }).catch((err: Error) => {
       console.error(`[judge] could not remove ${jobDir}: ${err.message}`);

@@ -56,9 +56,11 @@ Client → api (Express, :8080) → BullMQ queue (redis) → worker
 | `--cpus` | `0.5` | throttles CPU-bound abuse |
 | `--pids-limit` | `20` | stops fork-bombs |
 | `--network=none` | — | no outbound network from contestant code |
+| `--user=65534:65534` | non-root | lets the driver block `fork` with `RLIMIT_NPROC` (root ignores it) |
 | `--read-only` + `--tmpfs /tmp` | `noexec,nosuid,16m` | contestant code can't write to or execute from disk |
-| per-test `SIGALRM` | 3s | kills a single hung test case without killing the container |
-| outer `timeout` | 30s | kills the *whole container* if something escapes the per-test alarm (e.g. code that traps/ignores `SIGALRM`) |
+| per-test CPU limit | 1.5s CPU | a test is TLE if its measured CPU time (`getrusage`) is over the limit; `ITIMER_PROF` stops it at 1.2× |
+| `RLIMIT_CPU` | whole run | the kernel kills code that disarms the per-test timer |
+| outer `timeout` | 30s | wall-clock backstop for code that sleeps or blocks (uses no CPU time) |
 | `PYTHONHASHSEED=0` | fixed | deterministic hashing → deterministic dict/set iteration order across runs |
 
 ### Scoring model
@@ -90,7 +92,7 @@ Client → api (Express, :8080) → BullMQ queue (redis) → worker
 
 | Scenario | Handling |
 |---|---|
-| Infinite loop / `while True` | Per-test `SIGALRM` (3s) kills that test; if the contestant traps the signal, the outer container `timeout` (30s) kills the whole container and the job is marked `TIME_LIMIT_EXCEEDED` |
+| Infinite loop / `while True` | The per-test CPU timer stops that test (`TIME_LIMIT_EXCEEDED`) and the run moves on; code that catches or disarms the timer still gets TLE from its measured CPU time, and `RLIMIT_CPU` kills it if it loops forever |
 | Memory overflow | `--memory=128m` + `--read-only` container; Docker OOM-kills the container, surfaced as `RUNTIME_ERROR` |
 | Memory/fork leaks, fork bombs | `--pids-limit=20` caps process count inside the container |
 | Malformed / non-JSON driver output | Caught explicitly, reported as `RUNTIME_ERROR: Malformed driver output` instead of crashing the worker |
