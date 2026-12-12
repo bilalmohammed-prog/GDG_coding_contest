@@ -33,6 +33,7 @@ PROBLEM_ID = "top-k-frequent"
 TOTAL_SUBMISSIONS = 500
 USERS = 500
 RATE = None  # submits per second; None = burst
+SUBMIT_ONLY = False
 QUIET = False
 POLL_INTERVAL = 1.0
 # Worker concurrency is 5 (src/worker.ts). 100 jobs => 20 waves.
@@ -49,6 +50,13 @@ HTTP_LIMITS = httpx.Limits(
     max_connections=200,
     max_keepalive_connections=100,
 )
+# At most this many requests in flight (= the pool size). Requests beyond the pool size
+# used to wait inside httpx's pool, where each one gets slower the more are waiting: one
+# client sending 500 at once managed 158 req/s while 200 at once managed ~775 req/s
+# (docs/benchmarks.md, Phase 3). The "API throughput" of earlier phases measured this
+# client limit, not the server. Waiting here instead is cheap.
+MAX_IN_FLIGHT = 200
+IN_FLIGHT = None  # asyncio.Semaphore, created inside the running loop
 
 # ============================================================
 # 100 realistic contestant submissions
@@ -10762,12 +10770,13 @@ async def send_submission(client, index, code):
     try:
         # One key per submission attempt: if this request is retried, the API
         # returns the same submissionId instead of creating a second one.
-        response = await client.post(
-            API_URL,
-            json=payload,
-            headers={"Idempotency-Key": str(uuid.uuid4())},
-            timeout=10.0,
-        )
+        async with IN_FLIGHT:
+            response = await client.post(
+                API_URL,
+                json=payload,
+                headers={"Idempotency-Key": str(uuid.uuid4())},
+                timeout=10.0,
+            )
 
         code = response.status_code
         served_by = response.headers.get("x-served-by", "-")
@@ -10775,7 +10784,7 @@ async def send_submission(client, index, code):
             if not QUIET:
                 print(f"[Job {index + 1:03d}] Rejected {code} by {served_by} "
                       f"(Retry-After {response.headers.get('retry-after')})")
-            return None, sent_at, code, served_by
+            return None, sent_at, code, served_by, time.time() - sent_at
 
         response.raise_for_status()
 
@@ -10788,7 +10797,7 @@ async def send_submission(client, index, code):
                 f"Queued -> {submission_id} via {served_by}"
             )
 
-        return submission_id, sent_at, code, served_by
+        return submission_id, sent_at, code, served_by, time.time() - sent_at
 
     except Exception as e:
         print(
@@ -10796,7 +10805,7 @@ async def send_submission(client, index, code):
             f"Failed to queue -> {e}"
         )
 
-        return None, sent_at, getattr(getattr(e, "response", None), "status_code", "ERR"), "-"
+        return None, sent_at, getattr(getattr(e, "response", None), "status_code", "ERR"), "-", None
 
 
 def _result_payload(data):
@@ -10835,10 +10844,11 @@ async def poll_submission(client, index, submission_id, queued_at):
     while time.time() < deadline:
         elapsed = time.time() - queued_at
         try:
-            response = await client.get(
-                f"{STATUS_URL}/{submission_id}",
-                timeout=10.0,
-            )
+            async with IN_FLIGHT:
+                response = await client.get(
+                    f"{STATUS_URL}/{submission_id}",
+                    timeout=10.0,
+                )
             # Snapshot the body before parsing so we never depend on a
             # connection-pool Response object remaining valid.
             status_code = response.status_code
@@ -10934,7 +10944,7 @@ def percentile(values, p):
 
 
 def parse_args():
-    global BASE_URL, API_URL, STATUS_URL, TOTAL_SUBMISSIONS, POLL_TIMEOUT, QUIET, USERS, RATE
+    global BASE_URL, API_URL, STATUS_URL, TOTAL_SUBMISSIONS, POLL_TIMEOUT, QUIET, USERS, RATE, SUBMIT_ONLY
     parser = argparse.ArgumentParser(description="Judge load test")
     parser.add_argument("--url", default=BASE_URL, help="API base URL (default: $JUDGE_URL or http://localhost:8080)")
     parser.add_argument("-n", type=int, default=TOTAL_SUBMISSIONS, help="number of submissions (max 1000)")
@@ -10942,6 +10952,7 @@ def parse_args():
     parser.add_argument("--rate", type=float, help="submits per second (constant arrival rate); needs --duration")
     parser.add_argument("--duration", type=float, help="seconds to send for at --rate; sets -n = rate x duration")
     parser.add_argument("--users", type=int, default=USERS, help="distinct user ids, cycled (default 500)")
+    parser.add_argument("--submit-only", action="store_true", help="measure the submit path only: don't poll for verdicts")
     args = parser.parse_args()
     if (args.rate is None) != (args.duration is None):
         parser.error("--rate and --duration go together")
@@ -10955,6 +10966,7 @@ def parse_args():
     if args.users < 1:
         parser.error("--users must be at least 1")
     USERS = args.users
+    SUBMIT_ONLY = args.submit_only
     BASE_URL = args.url.rstrip("/")
     API_URL = f"{BASE_URL}/api/submit"
     STATUS_URL = f"{BASE_URL}/api/submission"
@@ -10966,6 +10978,8 @@ def parse_args():
 
 
 async def main():
+    global IN_FLIGHT
+    IN_FLIGHT = asyncio.Semaphore(MAX_IN_FLIGHT)
 
     mode = f"at {RATE:g}/s" if RATE else "at once"
     print(
@@ -10993,6 +11007,7 @@ async def main():
         queued_at = [item[1] for item in queued]
         codes = [item[2] for item in queued]
         served_by = [item[3] for item in queued]
+        submit_latencies = [item[4] for item in queued]
 
         queue_time = time.time() - start_time
 
@@ -11015,6 +11030,14 @@ async def main():
         if queue_time > 0:
             print(f"API Throughput      : {TOTAL_SUBMISSIONS / queue_time:.2f} req/sec")
         print("=" * 50)
+
+        if SUBMIT_ONLY:
+            lat = sorted(r for r in submit_latencies if r is not None)
+            if lat:
+                print(f"Submit latency      : p50 {percentile(lat, 50) * 1000:.0f} ms, "
+                      f"p95 {percentile(lat, 95) * 1000:.0f} ms, max {lat[-1] * 1000:.0f} ms")
+            print("(--submit-only: not polling for verdicts)")
+            return
 
         print(
             f"\n⏳ Polling {successful} jobs for results "

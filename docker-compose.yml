@@ -136,6 +136,9 @@ services:
       PORT: "3000"
       # Dev/test only: skip this fraction of enqueues to exercise the reconciler.
       FAULT_SKIP_ENQUEUE: ${FAULT_SKIP_ENQUEUE:-0}
+      # BENCHMARKS ONLY (scripts/bench-submit.sh): point the API at a throwaway queue no
+      # worker reads. Workers and the reconciler always use the default queue.
+      QUEUE_NAME: ${API_QUEUE_NAME:-code-submissions}
       # Behind Nginx: trust one proxy hop for the client address (rate limiting).
       TRUST_PROXY: "1"
       # Rate limiter and backpressure (ARCHITECTURE.md §3.3). Load tests raise the IP

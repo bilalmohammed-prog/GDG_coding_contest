@@ -252,11 +252,103 @@ spanned 4.5 verdicts/min): Nginx, three APIs and the limiter add no measurable c
 judging. The gap to Phase 0 is Phase 1's (CPU-time limits, explained there). Extra
 workers help until this laptop's CPU is full; past that, the gain needs more machines.
 
-API submit rate during the burst: 101 req/s (2 workers), 96 req/s (4 workers), 92 req/s
-(4 workers, confirmation), lower than
-Phase 2's 134 req/s through one API without Nginx. Not explained yet: these bursts compete
-with up to 40 running sandboxes for a pinned CPU, and the client is one Python process.
-Worth re-measuring on an idle stack (Phase 5, with per-hop metrics).
+API submit rate during these bursts: 101, 96 and 92 req/s, below Phase 2's 134 req/s
+through one API without Nginx. Investigated below ("The submit path"): the gap is the
+load-test client, not Nginx, the replicas or the limiter.
+
+### The submit path: what the 134 → 92 req/s gap was
+
+Every earlier phase reported "API throughput" as 500 submits sent at once by
+`load_test.py`, divided by the time until the last answer. Controlled runs on the same
+day, with the workers stopped so nothing competes for CPU (3 runs per setup, 500 submits
+each, `load_test.py --submit-only`):
+
+| Setup (workers stopped) | Old client (500 in flight) | Fixed client (≤ 200 in flight) |
+|---|---|---|
+| S1 direct to 1 API, limiter off (Phase 2's path) | 158.0, 157.6, 158.4 req/s | 804, 882, 356* |
+| S2 direct to 1 API, limiter on | 157.7, 156.0, 156.3 | |
+| S3 Nginx + 1 API, limiter off | 159.3, 158.6, 159.5 | |
+| — Nginx + 1 API, limiter on | | 804, 828, 825 |
+| S4 Nginx + 3 APIs, limiter off | 156.0, 156.6, 154.1 | |
+| S5 Nginx + 3 APIs, limiter on (Phase 3's path) | 156.8, 158.0, 157.0 | 814, 253*, 249* |
+
+\* a run with a burst stall, see below. "Limiter on" runs every layer at full cost
+(huge buckets, so nothing is rejected).
+
+**1. The client was the bottleneck.** All five setups gave the same 154 – 159 req/s, and
+tripling the API replicas added nothing, so the limit was shared. It was the client: one
+Python process at 99% CPU, with an `httpx` pool of 200 connections. One client's rate
+against how many submits it sends at once (2 runs each, Nginx + 3 APIs):
+
+| Sent at once | 150 | **200** (pool size) | 250 | 300 | 400 | 500 |
+|---|---|---|---|---|---|---|
+| req/s | 670, 680 | **763, 788** | 634, 653 | 450, 458 | 246, 238 | 157, 158 |
+
+Past the pool size, requests wait inside `httpx`'s pool, and the rate falls steeply with
+how many wait. Two clients sending 250 each reached 526 – 583 req/s each at the same
+time. `load_test.py` now caps requests in flight at the pool size (an `asyncio`
+semaphore, polls included), and the same 500 submits run at **~800 – 880 req/s**.
+
+**2. Nginx, 3 replicas and the limiter cost nothing measurable on the submit path.** With
+the old client every setup was within 154 – 159 req/s; with the fixed client the
+unstalled runs were 804 – 882 req/s whatever the setup. (The limiter alone: p50 0.10 ms
+per submit, `bench:ratelimit`.)
+
+**3. Judging load slows the client, and so the measured rate.** Old client, Nginx + 3
+APIs, while workers judge a backlog: 136 – 142 req/s with 2 workers × 4 sandboxes (within
+the core limit), **63 – 65 req/s** with 4 × 10 (CPU pinned), against 158 with nothing
+judging. A CPU-bound client on the same machine loses CPU to the sandboxes. The 92 – 101
+of the scaling runs fall in between: those bursts start before the sandboxes ramp up.
+
+So Phase 0 – 2's "API throughput" figures (125 – 134 req/s) measured this client on a
+machine that was also judging; they say little about the API. They stay as recorded, for
+comparison under the same method.
+
+**4. Burst stalls: open.** With the fixed client, some runs of 500 had a stall: p95 1.6 –
+1.8 s and max 1.7 – 1.9 s instead of ~0.5 s, which cut the rate to 250 – 295 req/s. Seen
+in 3 of 9 runs above, and in 5 of 6 runs sent 2 s apart; the first run after a pause was
+always clean. What it is not, checked during stalling runs:
+- Redis: no latency event above 50 ms (`LATENCY LATEST`), empty slow log, no enqueue
+  timeouts in the API logs.
+- dropped connections: `ListenOverflows`, `ListenDrops`, `TCPReqQFullDrop` and
+  `TCPBacklogDrop` stayed 0 on the host, in Nginx and in all 3 API containers.
+- server-side TIME_WAIT reuse: the TIME_WAIT sockets are all client-side (0 server-side).
+- background work at steady load: 10 submits/s for 150 s across two Redis snapshots and a
+  Postgres checkpoint gave max 15 ms.
+It also did not appear in 3 back-to-back runs of 200 (658 – 745 req/s, max 242 ms;
+throwaway queue, `scripts/bench-submit.sh`). So it needs bursts of more than 200 in a
+row; the 1.0 – 1.4 s extra wait looks like a TCP retransmission timeout on the
+connections the client opens, but the cause is unconfirmed. Next step (Phase 5): per-hop
+timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run.
+
+**Cleanup.** These runs first went to the real queue with the workers stopped and left
+28,285 unjudged submissions; they were removed from the queue and closed with
+`mark_failed` ("benchmark submission, not judged"), and `npm run verify -- --since
+2026-12-12T13:17:40Z` passes (604 `DONE`, 28,285 `FAILED`). Submit-only benchmarks now
+go through `scripts/bench-submit.sh`: a throwaway `bench-*` queue no worker reads,
+workers and reconciler stopped, cleanup on exit.
+
+### Nginx re-resolution: `upstream … resolve` vs. a variable in `proxy_pass`
+
+Three trials of each disruption, 9 health checks every 0.5 s (no submissions):
+
+| Disruption | `upstream { server api:3000 resolve; }` | `set $api_backend …; proxy_pass $api_backend;` |
+|---|---|---|
+| `--force-recreate` all 3 APIs | all new replicas after 9.5 / 9.6 / 9.5 s, 0 errors | **3.9 / 3.9 / 4.0 s**, 0 errors |
+| remove all APIs, 7 s with none, create 3 | 16.5 / 17.1 / 17.1 s; 81, 81, 81 non-200 | **11.1 / 11.1 / 11.7 s; 27, 27, 27** |
+
+Spread with the variable form: 200 / 198 / 202 over 600 requests; a 4th replica got its
+share at once. Killing one of 3 APIs during 150 submits: 150 × `202`, slowest request
+0.5 s (one connect timeout). The variable form is in use; it gives up keepalive to the
+replicas, which the submit-path runs above (S3–S5 vs S1–S2) show costs nothing visible.
+
+### Concurrency guard
+
+Workers now refuse to start beyond one sandbox per physical core (`src/worker/capacity.ts`,
+`ARCHITECTURE.md` §3.6). On this laptop (8 physical cores): 2 × 4 or 4 × 2 sandboxes start;
+scaling to 3 × 4 leaves the first 2 running and the 3rd refusing (also after restarting
+one of the first two); 1 × 10 refuses. The scaling runs above used 10 per worker, so
+repeating them needs `ALLOW_CPU_OVERSUBSCRIPTION=1`.
 
 ### Rate limiting and backpressure
 

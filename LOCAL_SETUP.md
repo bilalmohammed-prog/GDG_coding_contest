@@ -208,6 +208,9 @@ python load_test.py --quiet --rate 20 --duration 60          # constant arrival 
 QUEUE_MAX_WAITING=100 docker compose up -d --scale api=3 --scale worker=1   # see backpressure 503s
 scripts/rate-limit-burst.sh 20                               # 1 user: expect 3 x 202, 17 x 429
 npm run bench:ratelimit                                      # limiter cost per request (REDIS_URL)
+# Submit path only, no judging: throwaway bench-* queue, workers + reconciler stopped,
+# cleans up and restores the stack on exit. Prints the submission count first.
+scripts/bench-submit.sh S5 nginx 3 on 200 3                  # label, direct|nginx, APIs, limiter on|off, n, runs
 docker compose logs -f reconciler sentinel-1     # recovery and failover events
 
 # Chaos (Phase 2), each while a load test runs; then `npm run verify`
