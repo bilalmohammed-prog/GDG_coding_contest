@@ -56,7 +56,7 @@ Every API response carries `X-Served-By: <container hostname>`.
 Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
 api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
 
-**Replicas.** `docker compose up -d --scale api=3 --scale worker=4`. Nginx re-resolves
+**Replicas.** `WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4` (4 workers × 2 sandboxes = this laptop's 8 physical cores; with more, the extra workers refuse to start and log why). Nginx re-resolves
 `api` at request time (cached 5 s), so scaling up or down, or rebuilding the api
 containers, needs no Nginx restart: new replicas get traffic within ~4 s. A replica killed with
 `docker kill` stays down (Docker treats it as a manual stop) until `docker start`.
@@ -137,7 +137,9 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `MAX_CODE_LENGTH` | `50000` | | API rejects longer code with `413` |
 | `JOB_ATTEMPTS` | `5` | | BullMQ attempts per job (infrastructure errors only; verdicts aren't retried) |
 | `JOB_BACKOFF_MS` | `5000` | | First retry delay, doubled each attempt |
-| `WORKER_CONCURRENCY` | `10` | `${WORKER_CONCURRENCY:-10}` | Parallel jobs per worker |
+| `WORKER_CONCURRENCY` | `4` | `${WORKER_CONCURRENCY:-4}` | Parallel jobs (sandboxes) per worker. All workers' sandboxes on a machine must fit its physical cores, or the extra workers refuse to start: on this laptop (8 cores) 2 × 4 or 4 × 2 |
+| `NODE_PHYSICAL_CORES` | `0` (detect) | `${NODE_PHYSICAL_CORES:-0}` | Physical cores for that check; 0 reads `/proc/cpuinfo` |
+| `ALLOW_CPU_OVERSUBSCRIPTION` | `0` | `${ALLOW_CPU_OVERSUBSCRIPTION:-0}` | **Benchmarks only.** Start even with more sandboxes than physical cores (warns). Needed to repeat the Phase 0–3 runs at 10 per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
 | `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
@@ -199,6 +201,7 @@ python load_test.py --url http://localhost:8080
 
 # Load tests send everything from one IP: raise the per-IP limit first (Phase 3)
 export RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000
+export WORKER_CONCURRENCY=2                                  # 4 workers x 2 = 8 physical cores
 docker compose up -d --scale api=3 --scale worker=4          # keep the scale on every `up`
 python load_test.py --quiet -n 500                           # burst; per-replica spread at the end
 python load_test.py --quiet --rate 20 --duration 60          # constant arrival rate

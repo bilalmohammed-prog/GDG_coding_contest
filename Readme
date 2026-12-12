@@ -127,7 +127,7 @@ rebuilt from Postgres by the reconciler.
 | Zero-score submissions | Explicitly **not** inserted into `submissions` — a broken/failed submission never creates or clobbers a leaderboard row |
 | Client retries a submit | Same `Idempotency-Key` returns the same submission; it is judged once |
 | Docker daemon, disk or database failure | `InfraError`: lease released, BullMQ retries with backoff; after the last attempt the row is `FAILED` / `SYSTEM_ERROR`, never a fake `RUNTIME_ERROR` |
-| High concurrency load | One worker × `WORKER_CONCURRENCY` (default 10) Docker executions; validated with `load_test.py` (500 concurrent submissions) and `npm run verify` (`docs/benchmarks.md`) |
+| High concurrency load | Workers × `WORKER_CONCURRENCY` (default 4) Docker executions, capped at one per physical core of the machine (a worker beyond that refuses to start); validated with `load_test.py` (500 concurrent submissions) and `npm run verify` (`docs/benchmarks.md`) |
 
 ---
 
@@ -299,7 +299,7 @@ Needs Docker with Compose v2, plus Node 22 for the tests. No cloud accounts or k
 ```bash
 npm install
 docker compose up -d --build     # builds the images, migrates, starts everything
-docker compose up -d --scale api=3 --scale worker=4   # replicas behind Nginx
+WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4   # replicas behind Nginx (4 x 2 sandboxes fits 8 cores)
 curl localhost:8080/healthz      # {"ok":true}, through Nginx
 
 npm test                         # unit + integration (integration needs the stack up)
@@ -361,7 +361,7 @@ throughput, the verdict breakdown and p50/p95 time to verdict.
 ```bash
 pip install httpx                # or use a virtualenv
 # every request comes from one IP: raise the per-IP limit on the stack first
-RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000 docker compose up -d --scale api=3 --scale worker=4
+RATE_LIMIT_IP_PER_MIN=100000 RATE_LIMIT_IP_BURST=100000 WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4
 python load_test.py -n 500 --quiet            # burst, against http://localhost:8080
 python load_test.py --rate 20 --duration 60   # constant arrival rate
 python load_test.py --url http://host:8080    # or JUDGE_URL=...

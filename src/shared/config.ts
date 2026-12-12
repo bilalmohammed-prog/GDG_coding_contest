@@ -28,6 +28,14 @@ function fraction(env: Env, name: string, fallback: number): number {
   return value;
 }
 
+function flag(env: Env, name: string, fallback: boolean): boolean {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new Error(`Config: ${name} must be 0/1/true/false, got "${raw}"`);
+}
+
 // "host:port,host:port" -> [{ host, port }]. Empty -> [] (connect to REDIS_URL directly).
 function hostList(env: Env, name: string): { host: string; port: number }[] {
   const raw = env[name];
@@ -91,7 +99,14 @@ export function loadConfig(env: Env = process.env) {
     queueDepthStaleMs: int(env, 'QUEUE_DEPTH_STALE_MS', 10_000),
     backpressureRetryAfterSeconds: int(env, 'BACKPRESSURE_RETRY_AFTER_SECONDS', 5),
 
-    workerConcurrency: int(env, 'WORKER_CONCURRENCY', 10),
+    // Sandboxes per worker. All workers' sandboxes on one machine must not exceed its
+    // physical cores (src/worker/capacity.ts): 4 lets one worker start on a 4-core node.
+    workerConcurrency: int(env, 'WORKER_CONCURRENCY', 4),
+    // Physical cores of this machine for that check; 0 = detect from /proc/cpuinfo.
+    nodePhysicalCores: int(env, 'NODE_PHYSICAL_CORES', 0),
+    // BENCHMARKS ONLY: start even with more sandboxes than physical cores (logs a
+    // warning). Verdicts near the time limit then depend on load.
+    allowCpuOversubscription: flag(env, 'ALLOW_CPU_OVERSUBSCRIPTION', false),
     // Claim lease. Must exceed the worst-case judge time (container timeout +
     // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
     leaseSeconds: int(env, 'LEASE_SECONDS', 90),

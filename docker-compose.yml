@@ -181,7 +181,12 @@ services:
     user: root
     environment:
       <<: *app-env
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
+      # All workers' sandboxes on this machine must fit its physical cores, or a worker
+      # refuses to start (src/worker/capacity.ts). E.g. 8 cores: 2 workers x 4.
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      NODE_PHYSICAL_CORES: ${NODE_PHYSICAL_CORES:-0}
+      # BENCHMARKS ONLY: start anyway when oversubscribed (verdicts near the limit drift).
+      ALLOW_CPU_OVERSUBSCRIPTION: ${ALLOW_CPU_OVERSUBSCRIPTION:-0}
       CONTAINER_TIMEOUT_SECONDS: ${CONTAINER_TIMEOUT_SECONDS:-30}
       JOB_DIR: /tmp/judge-jobs
       # Local benchmarks only: pin sandboxes to these CPUs (LOCAL_SETUP.md).

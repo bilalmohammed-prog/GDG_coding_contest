@@ -214,6 +214,7 @@ Dockerfile.judge
 - [x] `X-Served-By: <hostname>` response header in the API; the status endpoint returns `judgedBy` (`worker_id`).
 - [x] Confirm nothing in the API or worker keeps local state that breaks with replicas, such as in-memory caches or local files outside `JOB_DIR`. Checked: the API keeps only its Postgres pool and Redis connection; the worker writes only `JOB_DIR/job_<submission id>`, unique per submission, so workers sharing the host directory never collide. The reconciler already uses an advisory lock.
 - [x] `docker compose up --scale api=3 --scale worker=4` works. Requests split 10/10/10 over 3 APIs; 150 submits judged 38/38/38/36 over 4 workers; killing an API mid-loop gave 150/150 `202`.
+- [x] Workers refuse to start beyond one sandbox per physical core (`src/worker/capacity.ts`): physical cores from `/proc/cpuinfo`, workers on the machine from the Docker daemon, ranked by container number so the first ones always fit and only the extra ones refuse (also after a restart). `WORKER_CONCURRENCY` default 10 → 4; `ALLOW_CPU_OVERSUBSCRIPTION=1` for benchmarks. Added after the scaling benchmark showed oversubscription flips verdicts.
 - [x] Worker ID gets a random part at start-up (`hostname:pid:random`). Carried over from Phase 2: in a container the pid is always 1 and a restarted container keeps its hostname, so a restarted worker was named like the dead one.
 
 **3.2 Distributed rate limiter** (§3.3)
