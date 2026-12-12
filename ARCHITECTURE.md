@@ -164,7 +164,7 @@ Postgres holds three tables. Everything else (Redis queue, Kafka topic, leaderbo
 -- Every accepted submission, written BEFORE it is enqueued.
 create table submission_log (
   id               uuid primary key default gen_random_uuid(),
-  user_id          text not null,
+  user_id          bigint not null,                   -- matches submissions.user_id
   problem_id       text not null,
   idempotency_key  text not null,
   code             text not null,
@@ -257,13 +257,13 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 1. **Claim with a lease before judging.** The lease makes sure only one worker judges a submission at a time, and lets another worker take over if the holder dies:
 
    ```sql
-   create function claim_submission(p_id uuid, p_worker text)
+   create function claim_submission(p_id uuid, p_worker text, p_lease_seconds int)
    returns text language plpgsql as $$
    declare v_status text;
    begin
      update submission_log
         set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
-            lease_until = now() + interval '90 seconds', updated_at = now()
+            lease_until = now() + make_interval(secs => p_lease_seconds), updated_at = now()
       where id = p_id
         and (status in ('PENDING', 'FAILED')
              or (status = 'RUNNING' and lease_until < now()))
@@ -279,7 +279,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → throw a `LeaseHeld` error, so BullMQ retries with backoff. By the next attempt the holder has either finished (`DONE`) or its lease has expired (claimable).
 
-   **Lease length:** 90 s, longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
+   **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 20 s). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
 
 2. **Commit the result, the best score and the event in one transaction.**
 
@@ -309,7 +309,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
      end if;
 
      insert into event_outbox (aggregateid, payload)
-     values (v_row.user_id, jsonb_build_object(
+     values (v_row.user_id::text, jsonb_build_object(
        'submissionId', v_row.id, 'userId', v_row.user_id, 'problemId', v_row.problem_id,
        'verdict', p_verdict, 'score', p_score, 'instructions', p_instr,
        'judgedAt', now()));

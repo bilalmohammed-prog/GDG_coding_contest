@@ -123,10 +123,10 @@ Dockerfile.judge
 
 ### Tasks
 
-**1.1 Schema** (`ARCHITECTURE.md` §3.4)
-- [ ] `0002_submission_log.sql`: the full table, including `idempotency_key`, `attempts`, `worker_id`, `lease_until`, `unique (user_id, idempotency_key)`, and the `(status, updated_at)` index.
-- [ ] `0003_event_outbox.sql`: Debezium-shaped columns (`aggregatetype`, `aggregateid`, `type`, `payload`). It's created now so `commit_result` has its final shape. Rows pile up harmlessly until Phase 4 reads them.
-- [ ] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
+**1.1 Schema** (`ARCHITECTURE.md` §3.4) (`submission_log.user_id` is `bigint` to match `submissions`; the lease length is a `claim_submission` parameter from `LEASE_SECONDS`.)
+- [x] `0002_submission_log.sql`: the full table, including `idempotency_key`, `attempts`, `worker_id`, `lease_until`, `unique (user_id, idempotency_key)`, and the `(status, updated_at)` index.
+- [x] `0003_event_outbox.sql`: Debezium-shaped columns (`aggregatetype`, `aggregateid`, `type`, `payload`). It's created now so `commit_result` has its final shape. Rows pile up harmlessly until Phase 4 reads them.
+- [x] `0004_functions.sql`: `claim_submission`, `commit_result`, `release_submission`, `mark_failed` (§3.6).
 
 **1.2 API: save before enqueue** (§3.2)
 - [ ] `POST /api/submit`:
@@ -160,6 +160,10 @@ Dockerfile.judge
 - [ ] **Lease test:** claim, then claim again (expect `RUNNING`); after the lease expires, claim succeeds.
 - [ ] **Idempotency test:** the same `Idempotency-Key` twice returns one `submissionId`.
 - [ ] `load_test.py` sends an `Idempotency-Key` per submission and polls the new status endpoint.
+
+**1.6 Verification tooling** (§8)
+- [ ] `scripts/verify.ts` v1 (`npm run verify`): no non-terminal rows, every best score equals the maximum recomputed from `DONE` rows, exactly one outbox row per `DONE` row and none otherwise.
+- [ ] `scripts/bench-db.ts`: p50/p95 of the `submission_log` insert and of `commit_result`, idle and under load.
 
 ### Exit criteria
 - All tests above pass.
