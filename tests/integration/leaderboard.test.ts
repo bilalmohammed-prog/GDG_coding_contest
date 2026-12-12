@@ -136,7 +136,7 @@ describe('rebuild', () => {
   });
 
   it('reads the same values when numeric/bigint come back as strings (CLI pools)', async () => {
-    const u = randomInt(1e8, 2e9);
+    const u = newUser();
     await commit(u, P2, 17, 1234);
     const raw = new pg.Client({
       connectionString: testDatabaseUrl(),
@@ -146,7 +146,8 @@ describe('rebuild', () => {
     try {
       const fromStrings = await expectedFromDb(raw);
       expect(fromStrings.get(P2)?.get(String(u))).toBe(rankValue(17, 1234));
-      expect(fromStrings).toEqual(await expectedFromDb(db));
+      // Only this run's problem: other test files write the test DB in parallel.
+      expect(only(fromStrings, [P2])).toEqual(only(await expectedFromDb(db), [P2]));
     } finally {
       await raw.end();
     }
