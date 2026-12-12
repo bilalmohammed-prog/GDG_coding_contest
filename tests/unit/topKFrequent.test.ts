@@ -27,12 +27,15 @@ describe('answersMatch', () => {
     expect(answersMatch([2, 3], [1, 1, 1, 2, 2, 3], 2)).toBe(false);
   });
 
-  // KNOWN BUG (pre-existing, kept unchanged in Phase 0): answersMatch never
-  // checks that each returned element's frequency is >= the k-th frequency,
-  // so [1, 3] passes even though 3 (freq 1) is below 2 (freq 2).
-  // `it.fails` flips to a failure once the bug is fixed; then make it `it`.
-  it.fails('rejects a below-threshold element alongside the top one', () => {
+  // Regression: answersMatch used to accept [1, 3] here, because it never
+  // checked that each returned element is at least as frequent as the k-th.
+  it('rejects a below-threshold element alongside the top one', () => {
     expect(answersMatch([1, 3], [1, 1, 1, 2, 2, 3], 2)).toBe(false);
+  });
+
+  it('rejects a below-threshold element when the k-th frequency is tied', () => {
+    // 2, 3, 4 tie at freq 2; 5 has freq 1.
+    expect(answersMatch([1, 5], [1, 1, 1, 2, 2, 3, 3, 4, 4, 5], 2)).toBe(false);
   });
 
   it('rejects the wrong length', () => {

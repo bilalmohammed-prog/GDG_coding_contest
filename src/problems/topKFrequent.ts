@@ -119,8 +119,9 @@ export function answersMatch(
 
   const kthFrequency = sorted[k - 1]![1];
 
-  // Every returned value must exist in nums.
-  if (!actual.every(value => frequency.has(value))) {
+  // Every returned value must exist in nums AND be at least as frequent as
+  // the k-th element (anything rarer can't be in any valid top k).
+  if (!actual.every(value => (frequency.get(value) ?? 0) >= kthFrequency)) {
     return false;
   }
 
