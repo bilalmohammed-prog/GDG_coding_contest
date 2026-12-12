@@ -179,11 +179,13 @@ Dockerfile.judge
 ### Tasks
 
 **2.1 Reconciler** (§3.9)
-- [ ] `src/reconciler/reconciler.ts`, its own compose service:
-  - a **dedicated** `pg.Client` (not the pool) holding `pg_try_advisory_lock`
-  - query stale `PENDING` rows and expired `RUNNING` rows
-  - apply the decision table: attempts cap → `FAILED`/`SYSTEM_ERROR`; job waiting/active → skip; job completed/failed → `remove()` then re-add; job missing → add
-- [ ] Interval, grace period and attempts cap come from config.
+- [x] `src/reconciler/reconciler.ts`, its own compose service:
+  - a **dedicated** `pg.Client` (not the pool) holding `pg_try_advisory_lock` (per pass, released at the end)
+  - query stale `PENDING` rows and expired `RUNNING` rows (`0005_reconciler.sql`: `find_stale_submissions`)
+  - apply the decision table: attempts cap → `FAILED`/`SYSTEM_ERROR` (`fail_stale_submission`, only if still stale); job waiting/active → skip; job completed/failed → `remove()` then re-add; job missing → add
+- [x] Interval, `PENDING` age, lease grace period and attempts cap come from config.
+- [x] API enqueue bounded by `ENQUEUE_TIMEOUT_MS` on a fail-fast Redis connection, so a Redis outage still answers `202` instead of hanging (§4.1). Found while planning this phase.
+- [x] Tests: `tests/unit/reconciler.test.ts` (decision table), `tests/integration/reconciler.test.ts` (every row of the table against real Postgres + Redis, conditional give-up, lock exclusion).
 
 **2.2 Redis Sentinel** (§3.5)
 - [ ] Compose: `redis-primary`, `redis-replica-1/2` (`replicaof`), `sentinel-1/2/3` (quorum 2), config files in `infra/redis/`.

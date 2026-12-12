@@ -73,6 +73,8 @@ services:
     environment:
       <<: *app-env
       PORT: "3000"
+      # Dev/test only: skip this fraction of enqueues to exercise the reconciler.
+      FAULT_SKIP_ENQUEUE: ${FAULT_SKIP_ENQUEUE:-0}
     # 8080 is the public entry point; Nginx takes it over in Phase 3.
     ports: ["${API_HOST_PORT:-8080}:3000"]
     depends_on:
@@ -108,6 +110,22 @@ services:
       judge-image: { condition: service_completed_successfully }
     # Let in-flight judges finish on `docker compose stop`.
     stop_grace_period: 40s
+    restart: unless-stopped
+
+  # Re-queues submissions that fell through the cracks (ARCHITECTURE.md §3.9).
+  # An advisory lock makes extra replicas harmless.
+  reconciler:
+    <<: *app
+    command: [node, dist/src/reconciler/reconciler.js]
+    environment:
+      <<: *app-env
+      RECONCILER_INTERVAL_SECONDS: ${RECONCILER_INTERVAL_SECONDS:-30}
+      RECONCILER_PENDING_AGE_SECONDS: ${RECONCILER_PENDING_AGE_SECONDS:-120}
+      RECONCILER_GRACE_SECONDS: ${RECONCILER_GRACE_SECONDS:-30}
+      RECONCILER_MAX_ATTEMPTS: ${RECONCILER_MAX_ATTEMPTS:-5}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
     restart: unless-stopped
 
 networks:

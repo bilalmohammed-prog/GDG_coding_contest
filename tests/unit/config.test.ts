@@ -38,3 +38,30 @@ describe('loadConfig: Phase 1 settings', () => {
     expect(c.jobAttempts).toBe(5);
   });
 });
+
+describe('loadConfig: Phase 2 settings', () => {
+  it('defaults to a direct Redis connection and no fault injection', () => {
+    const c = loadConfig({});
+    expect(c.redisSentinels).toEqual([]);
+    expect(c.redisSentinelName).toBe('judge-primary');
+    expect(c.faultSkipEnqueue).toBe(0);
+    expect(c.reconcilerIntervalSeconds).toBe(30);
+    expect(c.reconcilerPendingAgeSeconds).toBe(120);
+    expect(c.reconcilerGraceSeconds).toBe(30);
+    expect(c.reconcilerMaxAttempts).toBe(5);
+  });
+
+  it('parses the Sentinel list', () => {
+    const c = loadConfig({ REDIS_SENTINELS: 'sentinel-1:26379, sentinel-2:26379' });
+    expect(c.redisSentinels).toEqual([
+      { host: 'sentinel-1', port: 26379 },
+      { host: 'sentinel-2', port: 26379 },
+    ]);
+    expect(() => loadConfig({ REDIS_SENTINELS: 'sentinel-1' })).toThrow(/REDIS_SENTINELS/);
+  });
+
+  it('accepts FAULT_SKIP_ENQUEUE only as a fraction', () => {
+    expect(loadConfig({ FAULT_SKIP_ENQUEUE: '0.1' }).faultSkipEnqueue).toBe(0.1);
+    expect(() => loadConfig({ FAULT_SKIP_ENQUEUE: '10' })).toThrow(/FAULT_SKIP_ENQUEUE/);
+  });
+});
