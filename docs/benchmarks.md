@@ -722,3 +722,28 @@ starts from **0 workers**; one run each, 200 judged submissions.
   covered every job.
 - **Fallback** (`fallback.replicas: 4` when the metric is missing) is configured, not
   tested here.
+
+## Phase 6 — Out-of-process measurement: parity check (2026-12-13)
+
+The driver now runs each test in a fresh child process, measured and limited by a trusted parent (`ARCHITECTURE.md` §3.6 rule 4). Opcode counts could change, so every distinct stored program was judged with the old and the new driver: `scripts/judge-corpus.ts run` (sandbox only: no submissions, no queue, 8 at a time), then `compare`.
+
+**Corpus:** 751 distinct `top-k-frequent` programs from `submission_log` (old driver: 442 ACCEPTED, 252 WRONG_ANSWER, 49 RUNTIME_ERROR, 31 TIME_LIMIT_EXCEEDED, counted by verdict).
+
+| | Same verdict | Same score | Same opcode count | Median sandbox run |
+|---|---|---|---|---|
+| Old driver (in-process) | — | — | — | 2,293 ms |
+| First rewrite | 751/751 | 710/751 | 495/751 | 3,027 ms |
+| + preloaded modules | 751/751 | 751/751 | 495/751 | 3,130 ms |
+| **+ warmed ABC caches (final)** | **751/751** | **751/751** | **502/751** | **3,049 ms** |
+
+**What the first rewrite showed.** Fresh processes per test made every test pay for first-use work that the old driver paid once, on test 1:
+- `Counter.most_common` imports `heapq` on its first call: +4,783 opcodes, mostly import machinery (103 programs, 41 scores changed).
+- The first `isinstance(a_list, Mapping)` in a process runs `__subclasshook__` and caches the answer: +55 opcodes per test (146 programs).
+
+The child bootstrap now preloads the modules the old driver had loaded (plus `heapq`) and warms the ABC caches for the builtin types, before the contestant's code runs.
+
+**Final differences:** the 249 programs that differ all count *less*, by exactly the one-time cost the old driver charged to their first test (−55 for 142 programs, −4,887 for 42, −4,942 for 65), never per test. Scores are unchanged because the reference is far below those totals.
+
+**Cost:** one Python start per test (7 per submission): +756 ms median per submission (+33%) in sandbox time. Not on the throughput path's limit today (the 8 physical-core cap is), but noted.
+
+**Adversarial tests:** 10 in `tests/integration/sandbox.test.ts` ("out-of-process measurement"), one per attack in the §3.6 table, all passing; all 207 tests pass.

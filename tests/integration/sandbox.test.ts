@@ -1,14 +1,16 @@
 // The real driver in the real sandbox image (no stack needed, only Docker and the
 // `contest-judge` image): CPU-time limits and the ways submitted code might try to
-// get around them (ARCHITECTURE.md §3.6 rule 4).
+// get around them (ARCHITECTURE.md §3.6 rule 4), and the out-of-process measurement
+// (Phase 6, src/worker/driver.py.ts): what a test process can't reach or forge.
 import { execFile } from 'node:child_process';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import util from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildDriverScript } from '../../src/worker/driver.py.js';
-import { buildDockerArgs, classifySandboxRun } from '../../src/worker/judge.js';
+import { randomBytes } from 'node:crypto';
+import { buildChildScript, buildParentScript } from '../../src/worker/driver.py.js';
+import { buildDockerArgs, classifySandboxRun, parseDriverOutput } from '../../src/worker/judge.js';
 import type { SandboxOutcome, SandboxRun } from '../../src/worker/judge.js';
 
 const run = util.promisify(execFile);
@@ -28,21 +30,31 @@ type TestResult = { ok: boolean; error?: string; output?: unknown; instructions:
 // Runs `code` (defining f(x)) against tests [{x:1},{x:2}] in the sandbox.
 async function sandbox(code: string, testCount = 2): Promise<SandboxOutcome & { results?: TestResult[] }> {
   const name = `t${Math.random().toString(36).slice(2)}`;
-  const driverPath = path.join(dir, `${name}.py`);
-  const testsPath = path.join(dir, `${name}.json`);
-  await writeFile(driverPath, buildDriverScript(code, 'f', { testCpuLimitMs: LIMIT_MS, testWallLimitMs: WALL_LIMIT_MS, testCount }));
-  await writeFile(testsPath, JSON.stringify(Array.from({ length: testCount }, (_, i) => ({ x: i + 1 }))));
-  const args = buildDockerArgs({ solutionPath: driverPath, testsPath, image: 'contest-judge', containerTimeoutSeconds: CONTAINER_TIMEOUT });
+  const driverPath = path.join(dir, `${name}-driver.py`);
+  const childPath = path.join(dir, `${name}-child.py`);
+  const solutionPath = path.join(dir, `${name}-solution.py`);
+  await writeFile(driverPath, buildParentScript({ testCpuLimitMs: LIMIT_MS, testWallLimitMs: WALL_LIMIT_MS }));
+  await writeFile(childPath, buildChildScript('f'));
+  await writeFile(solutionPath, code);
+  const args = buildDockerArgs({ driverPath, childPath, solutionPath, image: 'contest-judge', containerTimeoutSeconds: CONTAINER_TIMEOUT });
+  const nonce = randomBytes(16).toString('hex');
+  const input = JSON.stringify({ nonce, tests: Array.from({ length: testCount }, (_, i) => ({ x: i + 1 })) });
 
   let r: SandboxRun;
   try {
-    const { stdout, stderr } = await run('docker', args);
+    const pending = run('docker', args);
+    pending.child.stdin?.on('error', () => undefined);
+    pending.child.stdin?.end(input);
+    const { stdout, stderr } = await pending;
     r = { ok: true, stdout, stderr };
   } catch (error) {
     r = { ok: false, error: error as Extract<SandboxRun, { ok: false }>['error'] };
   }
   const outcome = classifySandboxRun(r, CONTAINER_TIMEOUT);
-  return outcome.kind === 'output' ? { ...outcome, results: JSON.parse(outcome.stdout) as TestResult[] } : outcome;
+  if (outcome.kind !== 'output') return outcome;
+  const results = parseDriverOutput(outcome.stdout, nonce);
+  if (!results) throw new Error(`malformed driver output: ${outcome.stdout.slice(0, 300)}`);
+  return { ...outcome, results: results as TestResult[] };
 }
 
 // Burns roughly `seconds` of CPU in pure Python (no syscalls), then returns x*2.
@@ -82,8 +94,8 @@ describe('sandbox CPU limits', () => {
     expect(r.results?.[1]).toMatchObject({ ok: true, output: 4 });
   });
 
-  it('finishing over the limit is TLE even though the timer (1.2x) never fired', async () => {
-    // ~1.65 s CPU: above 1.5 s, below the 1.8 s timer. Tracing adds overhead too.
+  it('finishing over the limit is TLE even though the rlimit (2 s) never fired', async () => {
+    // ~1.65 s CPU: above 1.5 s, below the 2 s soft RLIMIT_CPU. Tracing adds overhead too.
     const r = await sandbox(burn(1.65), 1);
     expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
   });
@@ -98,9 +110,9 @@ def f(x):
         except BaseException:
             pass
 `, 1);
-    // The handler keeps firing every 0.5 s, the exception keeps being swallowed, and the
-    // whole-run RLIMIT_CPU ends it.
-    expect(r).toMatchObject({ kind: 'verdict', status: 'TIME_LIMIT_EXCEEDED' });
+    // Nothing is raised inside the test process any more: the kernel's per-test
+    // RLIMIT_CPU ends it (SIGXCPU, then SIGKILL), and the parent records a TLE.
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
   });
 
   it('disarming the timer does not help: the measured CPU time decides', async () => {
@@ -108,17 +120,16 @@ def f(x):
     expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
   });
 
-  it('disarming the timer and looping forever: killed by RLIMIT_CPU, not the wall clock', async () => {
+  it('ignoring SIGXCPU and looping forever: killed by the hard RLIMIT_CPU, not the wall clock', async () => {
     const started = Date.now();
     const r = await sandbox(`
 import signal
-signal.signal(signal.SIGPROF, signal.SIG_IGN)
+signal.signal(signal.SIGXCPU, signal.SIG_IGN)
 def f(x):
-    signal.setitimer(signal.ITIMER_PROF, 0)
     while True:
         pass
 `, 1);
-    expect(r).toMatchObject({ kind: 'verdict', status: 'TIME_LIMIT_EXCEEDED', error: 'CPU time limit for the whole run exceeded' });
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
     expect(Date.now() - started).toBeLessThan(CONTAINER_TIMEOUT * 1000);
   });
 
@@ -137,6 +148,104 @@ def f(x):
 
   it('cannot fork', async () => {
     const r = await sandbox('import os\ndef f(x):\n    pid = os.fork()\n    if pid == 0:\n        os._exit(0)\n    return x * 2\n', 1);
-    expect(r.results?.[0]).toMatchObject({ ok: false, error: expect.stringMatching(/BlockingIOError|Resource temporarily unavailable/) });
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: expect.stringMatching(/BlockingIOError|Resource temporarily unavailable|blocked by the judge: os.fork/) });
+  });
+});
+
+// Out-of-process measurement (Phase 6): each attack below worked against the previous
+// in-process driver. The parent measures and limits from outside; the child is
+// hardened (harder to forge the opcode count, not tamper-proof: ARCHITECTURE.md §4.7).
+describe('out-of-process measurement: what a test process cannot do', () => {
+  const blocked = (what: string) => ({ ok: false, error: expect.stringContaining(`blocked by the judge: ${what}`) });
+
+  it('turn off the opcode counter', async () => {
+    const r = await sandbox('import sys\ndef f(x):\n    sys.settrace(None)\n    return x * 2\n', 1);
+    expect(r.results?.[0]).toMatchObject(blocked('sys.settrace'));
+  });
+
+  it('reach the bootstrap frame (its counter and token) through a traceback or a generator', async () => {
+    const tb = await sandbox('def f(x):\n    try:\n        raise ValueError\n    except ValueError as e:\n        return str(e.__traceback__.tb_frame.f_back)\n', 1);
+    expect(tb.results?.[0]).toMatchObject(blocked('tb_frame'));
+    const gen = await sandbox('def g():\n    yield 1\ndef f(x):\n    return str(g().gi_frame)\n', 1);
+    expect(gen.results?.[0]).toMatchObject(blocked('gi_frame'));
+  });
+
+  it('fake its CPU time: the parent measures it from the kernel', async () => {
+    const r = await sandbox(`
+import resource, time
+_real = time.process_time
+resource.getrusage = lambda *a: resource.struct_rusage((0.0,) * 16)
+time.monotonic = lambda: 0.0
+def f(x):
+    end = _real() + 2.5
+    while _real() < end:
+        pass
+    return x * 2
+`, 1);
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: 'TIME_LIMIT_EXCEEDED' });
+  });
+
+  it('print a fake result: test processes have no stdout', async () => {
+    const fake = JSON.stringify({ nonce: 'guess', results: [{ ok: true, output: 99, instructions: 1 }] });
+    const r = await sandbox(`import os\ndef f(x):\n    print('${fake}')\n    os.write(1, b'${fake}\\n')\n    return x * 2\n`, 1);
+    expect(r.results?.[0]).toMatchObject({ ok: true, output: 2 });
+  });
+
+  it('forge its own result on the result pipe: no token, rejected', async () => {
+    const r = await sandbox(`
+import json, os, sys
+def f(x):
+    fd = int(sys.argv[1])
+    os.write(fd, (json.dumps({"token": "guess", "ok": True, "output": x * 2, "instructions": 1}) + "\\n").encode())
+    os._exit(0)
+`, 1);
+    expect(r.results?.[0]).toMatchObject({ ok: false, error: 'No valid result from the test process' });
+  });
+
+  it('write to the container stdout through /proc, or signal the parent', async () => {
+    const proc = await sandbox("def f(x):\n    open('/proc/1/fd/1', 'w').write('forged')\n    return x\n", 1);
+    expect(proc.results?.[0]).toMatchObject(blocked('open /proc/1/fd/1'));
+    const devfd = await sandbox("def f(x):\n    open('/dev/fd/1', 'w').write('forged')\n    return x\n", 1);
+    expect(devfd.results?.[0]).toMatchObject(blocked('open /dev/fd/1'));
+    const kill = await sandbox('import os\ndef f(x):\n    os.kill(os.getppid(), 9)\n    return x\n', 1);
+    expect(kill.results?.[0]).toMatchObject(blocked('os.kill'));
+  });
+
+  it('reach its own memory: ctypes, /proc/self/mem, a symlink to it', async () => {
+    const ct = await sandbox('import ctypes\ndef f(x):\n    return x\n', 1);
+    expect(ct.results?.[0]).toMatchObject(blocked('import ctypes'));
+    const mem = await sandbox("def f(x):\n    open('/proc/self/mem', 'rb')\n    return x\n", 1);
+    expect(mem.results?.[0]).toMatchObject(blocked('open /proc/self/mem'));
+    const link = await sandbox("import os\ndef f(x):\n    os.symlink('/proc/self/mem', '/tmp/m')\n    return x\n", 1);
+    expect(link.results?.[0]).toMatchObject(blocked('os.symlink'));
+  });
+
+  it('run another program instead (exec keeps the process, so the fork limit does not stop it)', async () => {
+    const r = await sandbox("import os, sys\ndef f(x):\n    os.execv(sys.executable, [sys.executable, '-c', 'pass'])\n", 1);
+    expect(r.results?.[0]).toMatchObject(blocked('os.exec'));
+  });
+
+  it('carry state to the next test through files, shared memory or module globals', async () => {
+    const r = await sandbox(`
+import os
+SEEN = []
+def f(x):
+    if x == 1:
+        SEEN.append(1)
+        open('/tmp/cache', 'w').write('1')
+        open('/dev/shm/cache', 'w').write('1')
+        os.mkdir('/tmp/locked')
+        open('/tmp/locked/a', 'w').write('1')
+        os.chmod('/tmp/locked', 0o000)
+        return x * 2
+    leaked = [p for p in ('/tmp/cache', '/dev/shm/cache', '/tmp/locked') if os.path.exists(p)]
+    return leaked or SEEN or x * 2
+`, 2);
+    expect(r.results).toMatchObject([{ ok: true, output: 2 }, { ok: true, output: 4 }]);
+  });
+
+  it('see other tests: no tests file, nothing left on stdin, only its own arguments', async () => {
+    const r = await sandbox("import os, sys\ndef f(x):\n    return [os.path.exists('/app/tests.json'), sys.stdin.read(), x]\n", 2);
+    expect(r.results?.map((t) => t.output)).toEqual([[false, '', 1], [false, '', 2]]);
   });
 });

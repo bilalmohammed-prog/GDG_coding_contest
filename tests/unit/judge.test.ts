@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { ProblemModule } from '../../src/problems/types.js';
 import { topKFrequentProblem } from '../../src/problems/topKFrequent.js';
-import { ALL_PASSED_BONUS, buildDockerArgs, classifySandboxRun, EXIT_MARKER, scoreDriverResults } from '../../src/worker/judge.js';
+import { ALL_PASSED_BONUS, buildDockerArgs, classifySandboxRun, EXIT_MARKER, parseDriverOutput, scoreDriverResults } from '../../src/worker/judge.js';
 import type { DriverTestResult, SandboxRun } from '../../src/worker/judge.js';
 import { InfraError } from '../../src/worker/errors.js';
-import { buildDriverScript, cpuRlimit } from '../../src/worker/driver.py.js';
+import { BLOCKED_EVENTS, BLOCKED_MODULES, buildChildScript, buildParentScript, testCpuRlimit } from '../../src/worker/driver.py.js';
 
 // A tiny problem so scores are easy to compute by hand:
 // reference = 100 instructions, answer = double the input.
@@ -88,8 +88,9 @@ describe('scoreDriverResults', () => {
 
 describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
   const args = buildDockerArgs({
-    solutionPath: '/tmp/judge-jobs/job_1/driver.py',
-    testsPath: '/tmp/judge-jobs/job_1/tests.json',
+    driverPath: '/tmp/judge-jobs/job_1/driver.py',
+    childPath: '/tmp/judge-jobs/job_1/child.py',
+    solutionPath: '/tmp/judge-jobs/job_1/solution.py',
     image: 'contest-judge',
     containerTimeoutSeconds: 30,
   });
@@ -105,14 +106,17 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
     expect(args[i + 1]).toMatch(/^\/tmp:.*\bnoexec\b/);
   });
 
-  it('mounts job files read-only and wraps python in timeout, reporting its exit status', () => {
+  it('mounts the three scripts read-only (no tests file: they go in on stdin, -i) and wraps python in timeout', () => {
+    expect(args).toContain('-i');
     expect(args).toContain('/tmp/judge-jobs/job_1/driver.py:/app/driver.py:ro');
-    expect(args).toContain('/tmp/judge-jobs/job_1/tests.json:/app/tests.json:ro');
+    expect(args).toContain('/tmp/judge-jobs/job_1/child.py:/app/child.py:ro');
+    expect(args).toContain('/tmp/judge-jobs/job_1/solution.py:/app/solution.py:ro');
+    expect(args.join(' ')).not.toContain('tests.json');
     expect(args.slice(-3)).toEqual(['sh', '-c', `timeout 30s python /app/driver.py; echo "${EXIT_MARKER}$?" >&2`]);
   });
 
   it('adds --cpuset-cpus only when a cpuset is given (local benchmarks), and validates it', () => {
-    const base = { solutionPath: 'a', testsPath: 'b', image: 'i', containerTimeoutSeconds: 30 };
+    const base = { driverPath: 'a', childPath: 'b', solutionPath: 'c', image: 'i', containerTimeoutSeconds: 30 };
     expect(buildDockerArgs(base).join(' ')).not.toContain('--cpuset-cpus');
     expect(buildDockerArgs({ ...base, cpuset: '' }).join(' ')).not.toContain('--cpuset-cpus');
     expect(buildDockerArgs({ ...base, cpuset: '0,2,4-6' })).toContain('--cpuset-cpus=0,2,4-6');
@@ -120,7 +124,7 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
   });
 
   it('rejects a non-integer timeout (it is interpolated into the shell command)', () => {
-    expect(() => buildDockerArgs({ solutionPath: 'a', testsPath: 'b', image: 'i', containerTimeoutSeconds: 1.5 })).toThrow();
+    expect(() => buildDockerArgs({ driverPath: 'a', childPath: 'b', solutionPath: 'c', image: 'i', containerTimeoutSeconds: 1.5 })).toThrow();
   });
 
   it('never adds privileged or host-network flags', () => {
@@ -128,35 +132,76 @@ describe('buildDockerArgs (sandbox invariant, CLAUDE.md #7)', () => {
   });
 });
 
-describe('buildDriverScript', () => {
-  const s = buildDriverScript('def f(x):\n    return x', 'f', { testCpuLimitMs: 1500, testWallLimitMs: 6000, testCount: 7 });
+describe('driver scripts (out-of-process measurement)', () => {
+  const parent = buildParentScript({ testCpuLimitMs: 1500, testWallLimitMs: 6000 });
+  const child = buildChildScript('f');
 
-  it('embeds the code and entry function', () => {
-    expect(s).toContain('def f(x):\n    return x');
-    expect(s).toContain('output = f(**test)');
+  it('per-test CPU rlimit on the child: soft at 1.2x the limit, hard 1 s later', () => {
+    expect(testCpuRlimit({ testCpuLimitMs: 1500, testWallLimitMs: 6000 })).toEqual({ soft: 2, hard: 3 });
+    expect(parent).toContain('CPU_SOFT, CPU_HARD = 2, 3');
   });
 
-  it('uses a CPU-time timer with a 1.2x grace and judges by measured CPU time', () => {
-    expect(s).toContain('signal.setitimer(signal.ITIMER_PROF, 1.7999999999999998, 0.5)'.replace('1.7999999999999998', String(1.5 * 1.2)));
-    expect(s).toContain('if __cpu_seconds() - started > 1.5 or');
-    expect(s).not.toMatch(/signal\.alarm/);
+  it('the parent judges CPU time from the kernel, sets the limits before exec, and is non-dumpable', () => {
+    expect(parent).toContain('resource.getrusage(resource.RUSAGE_CHILDREN)');
+    expect(parent).toContain('preexec_fn=child_limits');
+    expect(parent).toContain('resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))');
+    expect(parent).toContain('libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)');
+    expect(parent).toMatch(/CPU_LIMIT = 1\.5\b/);
+    expect(parent).toMatch(/WALL_LIMIT = 6\b/);
   });
 
-  it('adds a per-test wall-clock backstop for code that sleeps', () => {
-    expect(s).toContain('signal.setitimer(signal.ITIMER_REAL, 6, 0.5)');
-    expect(s).toContain('__wall_seconds() - wall_started > 6:');
+  it('each child is a fresh interpreter with only its own input; the parent cleans up after it', () => {
+    expect(parent).toContain('[sys.executable, "-s", "-S", CHILD, str(w)]');
+    expect(parent).toContain('json.dumps({"token": token, "args": args})');
+    expect(parent).toContain('close_fds=True');
+    for (const top of ['/tmp', '/dev/shm', '/dev/mqueue']) expect(parent).toContain(`"${top}"`);
+    expect(parent).toContain('clear_sysv_ipc()');
   });
 
-  it('caps the whole run with RLIMIT_CPU and blocks fork, before the contestant code', () => {
-    const { soft, hard } = cpuRlimit({ testCpuLimitMs: 1500, testWallLimitMs: 6000, testCount: 7 });
-    expect({ soft, hard }).toEqual({ soft: 14, hard: 16 }); // ceil(7 * 1.5 * 1.2) + 1
-    const rlimit = s.indexOf(`resource.setrlimit(resource.RLIMIT_CPU, (${soft}, ${hard}))`);
-    const nproc = s.indexOf('resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))');
-    const code = s.indexOf('def f(x):');
-    expect(rlimit).toBeGreaterThan(-1);
-    expect(nproc).toBeGreaterThan(-1);
-    expect(rlimit).toBeLessThan(code);
-    expect(nproc).toBeLessThan(code);
+  it('the child installs the tracer, then the hook, then runs the contestant code', () => {
+    const settrace = child.indexOf('sys.settrace(tracer)');
+    const hook = child.indexOf('sys.addaudithook(__judge_hook)');
+    const exec = child.indexOf('exec(code, namespace)');
+    expect(settrace).toBeGreaterThan(-1);
+    expect(settrace).toBeLessThan(hook);
+    expect(hook).toBeLessThan(exec);
+    expect(child).toContain('output = fn(**args)');
+  });
+
+  it('the tracer keeps its state in defaults, not a closure (cells can be set without an audit event)', () => {
+    expect(child).toContain('def tracer(frame, event, arg, _step=step, _self=None):');
+    expect(child).toContain('tracer.__defaults__ = (step, tracer)');
+  });
+
+  it('the hook blocks the known routes to the counter, the token and other processes', () => {
+    for (const e of ['sys.settrace', 'sys._getframe', 'gc.get_objects', 'os.exec', 'os.kill', 'os.symlink']) {
+      expect(BLOCKED_EVENTS).toContain(e);
+      expect(child).toContain(`"${e}"`);
+    }
+    for (const m of ['ctypes', '_ctypes', '_testcapi']) expect(BLOCKED_MODULES).toContain(m);
+    expect(child).toContain('"tb_frame", "gi_frame"');
+    expect(child).toContain('"__code__", "__defaults__"');
+  });
+});
+
+describe('parseDriverOutput: only the line with this run\'s nonce counts', () => {
+  const results = [{ ok: true, output: 2, instructions: 5 }];
+  const line = (nonce: string) => JSON.stringify({ nonce, results });
+
+  it('accepts the one line with the nonce', () => {
+    expect(parseDriverOutput(`${line('n1')}\n`, 'n1')).toEqual(results);
+  });
+
+  it('rejects a forged line without the nonce, alone or next to the real one', () => {
+    expect(parseDriverOutput(`${line('guess')}\n`, 'n1')).toBeNull();
+    expect(parseDriverOutput(`${line('guess')}\n${line('n1')}\n`, 'n1')).toBeNull();
+    expect(parseDriverOutput(`${JSON.stringify(results)}\n`, 'n1')).toBeNull();
+  });
+
+  it('rejects empty or malformed output', () => {
+    expect(parseDriverOutput('', 'n1')).toBeNull();
+    expect(parseDriverOutput('{"nonce": "n1", "results": 5}', 'n1')).toBeNull();
+    expect(parseDriverOutput('not json', 'n1')).toBeNull();
   });
 });
 
