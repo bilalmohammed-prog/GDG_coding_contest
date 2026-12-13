@@ -511,6 +511,13 @@ checks only this run. Log: `tmp/rehearsal-2.log` (not committed).
 | Step 7: 20 submits from one user | 3 accepted, 17 rejected, over 3 API replicas |
 | Trace of one submission (Jaeger, checked in 5.2 on the same code) | one trace, 23 spans: api → worker (claim, sandbox, commit) → Debezium hop (reconstructed) → leaderboard + analytics |
 
+**Verdicts are reproducible through the chaos:** the load test sends the same 660
+programs in the same order each run, and all **659/659** programs present in both
+rehearsals got the same verdict and score in both (crash, takeover, failover, Kafka outage
+and 4 → 1 → 4 scaling hitting different submissions each time). The verdict mix changes
+over the run only because programs 400–659 are the deliberately inefficient ones (TLE on
+the large tests 6–7, partial credit); Grafana's verdict panel shows that shift.
+
 The load test's own "time to verdict" (p50 165 s) is not used: in rate mode it starts
 polling only after the last submit, so it measures its own polling delay.
 

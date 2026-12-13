@@ -1,91 +1,134 @@
-# GDG VIT Chennai — Remote Runtime Environment (Speed-Coding Judge)
+# Distributed Code Judge
 
-A remote code execution and judging system built for GDG VIT Chennai's speed-coding
-event. Contestants submit Python solutions over HTTP; the system compiles/runs each
-submission inside an isolated Docker sandbox, scores it against a reference-instruction
-benchmark, and persists the best result per contestant to Postgres.
+A code-judging backend for a speed-coding contest. Contestants submit Python over HTTP;
+each submission runs in a locked-down, single-use Docker sandbox, is scored by **opcode
+count** (faster code scores higher, independent of machine load), and the best score per
+contestant goes onto a live leaderboard.
 
-**Stack:** Node.js (TypeScript, ESM) · Express · BullMQ · Redis · Docker · PostgreSQL (`pg`) · Debezium · Kafka · Docker Compose
+It started as a single hosted app (Supabase, Upstash, Vercel; see
+[`docs/history.md`](docs/history.md)) and was rebuilt, in measured phases, as a
+**distributed system that runs locally with Docker Compose**: several API replicas behind
+Nginx, a Redis queue with Sentinel failover, N workers, a Postgres source of truth with a
+transactional outbox, Debezium → Kafka → consumers for the leaderboard, and Prometheus,
+Grafana and Jaeger to watch it. Every component is there because a failure case needed
+it (`ARCHITECTURE.md` §4), and every claim below is a test or a measured number
+([`docs/benchmarks.md`](docs/benchmarks.md)).
 
-> **Status:** being rebuilt as a distributed system (see `ARCHITECTURE.md` and
-> `IMPLEMENTATION_PLAN.md`). Phase 0 moved it from Supabase, Upstash, Vercel and PM2 to a
-> single local Docker Compose stack with unchanged judging behaviour; Phase 1 made results
-> correct under duplicates and retries; Phase 2 made it survive a lost enqueue, a killed
-> worker and a Redis failover with nothing lost; Phase 3 put Nginx in front of several API
-> replicas and workers, with a shared rate limiter and queue backpressure; Phase 4 publishes
-> every result from a Postgres outbox through Debezium and Kafka to a live leaderboard,
-> without Kafka ever being on the judging path. §2–§5 below describe
-> the original hosted deployment and are kept as the project's history.
+**Stack:** TypeScript (Node 22, ESM) · Express · BullMQ · Redis + Sentinel · PostgreSQL ·
+Debezium · Kafka (KRaft) · Docker · Nginx · Prometheus · Grafana · OpenTelemetry/Jaeger · pino
 
----
+<!-- Demo GIF: record with DEMO.md Part E, save as docs/img/demo.gif, then uncomment.
+![The demo: chaos steps on the left, Grafana on the right](docs/img/demo.gif)
+-->
 
-## 1. How It Works
+## The demo, in numbers
+
+One command, `npm run demo`, runs every chaos step of [`DEMO.md`](DEMO.md) while a load
+test submits 2 programs a second, then verifies the results against Postgres. Rehearsal
+of 2026-12-13 (3 APIs, 4 workers × 2 sandboxes, demo timings from `.env.demo`):
+
+| What happened | Measured |
+|---|---|
+| Whole run: 7 chaos steps + verification | **6.8 min**, 663 submissions |
+| Submissions lost / best scores wrong / duplicate results | **0 / 0 / 0** (`verify` PASS) |
+| Same verdict and score for the same program across two chaos runs | **659 / 659** |
+| Time to verdict through all of it (submit → `DONE`) | p50 **3.8 s**, p95 **66.8 s** |
+| A worker SIGKILLed mid-judge | its submission done **38 s** later (30 s lease) |
+| A worker frozen past its lease, then woken up | taken over by another worker; the zombie's late commit **refused** |
+| Redis primary SIGKILLed | Sentinel promotes a replica in **6.3 s** |
+| Kafka stopped for 60 s | judging carried on (64 verdicts); leaderboard **caught up 11 s** after restart |
+| 20 submits from one user, spread over 3 API replicas | 3 accepted, 17 rejected: the limit holds across replicas |
+| Throughput, 1 → 4 workers (500-submission bursts) | 211 → 291–300 verdicts/min, bounded by the laptop's 8 cores |
+
+The rehearsal before that one found a real bug. After a Redis failover, workers that were
+idle at the time never fetched again: a BullMQ + ioredis interaction leaves their blocking
+connection `reconnecting` forever. It was reproduced outside the stack and fixed with a
+per-worker fetch watchdog (`src/worker/fetchWatchdog.ts`); the story is in
+`docs/benchmarks.md`, Phase 5.
 
 ```
-Client → nginx (:8080) ──► api ×N (Express, stateless)
-                            │ ⓪ rate limit (token buckets + queue depth, in Redis)
-                            │ ① save PENDING ──────────► postgres (submission_log) ◄── reconciler
-                            │                              ▲  claim / commit_result     │ re-queues
-                            └ ② enqueue { submissionId } ─► BullMQ (Redis primary ◄─────┘ lost work
-                                                            + 2 replicas, 3 Sentinels) ──► worker ×N
-                                                                                            │ host Docker socket
-                                                                                            ▼
-                                                                      contest-judge sandbox (per submission)
-
-postgres event_outbox ─WAL─► Debezium (Kafka Connect) ─► Kafka submission.judged ─┬─► leaderboard ─► Redis sorted sets
-                                                          (6 partitions, by user)  │   (ZADD GT)      + WebSocket /leaderboard
-                                                                                   └─► analytics (verdict counts)
+verify (submissions since 2026-12-13T09:12:25.444Z)
+✔ 663/663 submissions reached DONE or FAILED                   (0 lost or stuck; DONE 663)
+✔ best scores match the recomputed maximum                     (0 mismatches)
+✔ every DONE submission has exactly 1 event, every other none  (0 wrong; judged in the last 7 days)
+✔ Redis leaderboard matches the submissions table              (0 differences in 653 entries; waited 0.0 s)
+ℹ 2 submissions were retried or taken over (max 2 claims) — 0 duplicate results
+PASS: all checks hold
 ```
 
-Postgres is the source of truth; the queue only carries submission ids and can always be
-rebuilt from Postgres by the reconciler.
+![Grafana during the demo run: jobs per worker, queue depth, time to verdict, recoveries](docs/img/grafana-demo-run.png)
 
-0. **Enter** — Nginx spreads requests round-robin over the API replicas (each response
-   says which in `X-Served-By`). Before anything is saved, `POST /api/submit` passes the
-   rate limiter (`src/api/rateLimit.ts`): `503` while more than `QUEUE_MAX_WAITING` (1000)
-   jobs are waiting (backpressure), `429` when the client's IP bucket (30/min) or the
-   user's bucket (5/min, burst 3) is empty. The buckets live in Redis and are updated by
-   one Lua script, so the limits hold across all replicas. If Redis is unreachable the
-   per-user/IP limits are skipped; the queue-depth limit keeps its last value for 10 s,
-   then rejects.
-1. **Submit** — `POST /api/submit` validates the payload (`Idempotency-Key` header, code
-   length, known `problemId`), **saves** the submission to `submission_log` as `PENDING`,
-   then enqueues a BullMQ job carrying only `{ submissionId }` (`jobId` = the id) and
-   returns `202`. A retry with the same key returns the same `submissionId`. If Redis is
-   down or failing over, the row is already saved and the API still returns `202` within
-   `ENQUEUE_TIMEOUT_MS` (2 s); the reconciler enqueues it later.
-2. **Poll** — `GET /api/submission/:id` reads `submission_log`: `PENDING` / `RUNNING` /
-   `DONE` / `FAILED`, plus the verdict, score and error.
-3. **Claim** — the worker (`src/worker/worker.ts`, `WORKER_CONCURRENCY` jobs at once) calls
-   `claim_submission`, which moves the row to `RUNNING` with a lease (`LEASE_SECONDS`).
-   An already `DONE` row is skipped; a row leased by another worker is retried when that
-   lease expires.
-4. **Judge** — `judge.ts` wraps the contestant's function in a generated `driver.py` that
-   counts **opcodes** with `sys.settrace(..., f_trace_opcodes=True)` and enforces CPU-time
-   limits, then runs it in a locked-down, single-use Docker container (one per submission,
-   all tests in-process). The contestant's failures are verdicts; Docker, disk or database
-   failures are `InfraError`s: the lease is released and BullMQ retries.
-5. **Commit** — `commit_result` marks the row `DONE` (only the first commit wins),
-   max-merges the best score into `submissions` (higher score, or equal score with fewer
-   instructions), and writes a `submission.judged` event to `event_outbox`, all in one
-   transaction. If retries run out, the row ends `FAILED` with verdict `SYSTEM_ERROR`.
-6. **Recover** — every 30 s the reconciler (`src/reconciler/reconciler.ts`, one pass at a
-   time via a Postgres advisory lock) finds `PENDING` rows older than 2 minutes and
-   `RUNNING` rows whose lease expired, and re-queues any whose BullMQ job is missing or
-   finished. After 5 claims it marks the row `FAILED` / `SYSTEM_ERROR` instead, so a
-   submission that crashes workers can't loop forever. Redis runs under Sentinel: if the
-   primary dies, a replica is promoted in about 7 s and every client reconnects to it.
-7. **Publish** — Debezium reads the inserted `event_outbox` rows from Postgres's WAL
-   (logical replication slot) and publishes each to the Kafka topic `submission.judged`,
-   keyed by user. The leaderboard service (`src/leaderboard/`) applies each event with
-   `ZADD … GT` of a packed rank value (score, then fewer instructions), so duplicates and
-   out-of-order events are harmless, and pushes top-50 snapshots to browsers at
-   `/leaderboard` over a WebSocket. A separate `analytics` consumer group counts verdicts per
-   problem. If Kafka or Debezium is down, judging carries on and the leaderboard catches
-   up afterwards; it can always be rebuilt from `submissions` (`npm run leaderboard:rebuild`).
-   The reconciler deletes outbox rows older than 7 days.
+## Architecture
 
-### Sandbox constraints (per container)
+![Architecture](docs/architecture.png)
+
+A submission's path (source of truth for every decision: [`ARCHITECTURE.md`](ARCHITECTURE.md)):
+
+1. **Enter.** Nginx round-robins over the API replicas. A Redis Lua token bucket limits
+   per IP and per user across all replicas; past `QUEUE_MAX_WAITING` jobs, submits get
+   `503` (backpressure) instead of growing the backlog.
+2. **Save, then enqueue.** The API writes the submission to Postgres (`submission_log`,
+   `PENDING`) *before* adding a BullMQ job that carries only its id (`jobId` = id). If
+   Redis is down the row is already safe; the reconciler enqueues it later. Retries with
+   the same `Idempotency-Key` return the same submission.
+3. **Claim with a lease.** A worker calls `claim_submission`: `RUNNING` with a lease in
+   Postgres. A crashed or frozen worker's lease expires and another worker takes over
+   (`TAKEN_OVER`).
+4. **Judge.** The contestant's function runs in a single-use container (no network,
+   read-only, memory/PID/CPU limits, non-root) under a driver that counts opcodes and
+   enforces CPU-time limits. The contestant's failures are verdicts; Docker or database
+   failures are infrastructure errors that release the lease and retry.
+5. **Commit once.** `commit_result` marks the row `DONE` only if it isn't already,
+   max-merges the best score, and inserts an outbox event, in one transaction. A
+   duplicate run changes nothing.
+6. **Recover.** The reconciler (one instance at a time, by Postgres advisory lock)
+   re-queues rows whose job was lost or whose lease expired, and fails a submission after
+   5 claims so a poison submission can't loop.
+7. **Publish.** Debezium reads the outbox from Postgres's WAL and publishes to Kafka;
+   the leaderboard applies events with `ZADD GT` (duplicates and reordering are harmless)
+   and pushes to browsers over WebSocket. Kafka is never on the judging path, and the
+   leaderboard can be rebuilt from Postgres.
+
+**Observability.** Every service exposes Prometheus metrics (found by Docker service
+discovery, so scaled replicas appear on their own), logs JSON through pino with
+`submissionId`/`workerId`/`traceId` on every line, and traces through OpenTelemetry. The
+W3C trace context rides along the job, the database row, the outbox and the Kafka header,
+so one submission is one trace across the API, worker and consumers:
+
+![One submission's trace in Jaeger, across api, worker, leaderboard and analytics](docs/img/jaeger-trace.png)
+
+In [this trace](docs/img/jaeger-trace-worker-crash.png) the first worker was SIGKILLed
+right after claiming the job (its spans end with a missing parent); 36.5 s later, after
+its lease expired, another worker took the job over.
+
+## Run it
+
+Needs Docker with Compose v2, Node 22 and Python 3 with `httpx`. No cloud accounts.
+
+```bash
+npm install
+docker compose up -d --build                 # build, migrate, start everything
+docker compose up -d --scale api=3 --scale worker=4   # replicas (WORKER_CONCURRENCY x workers <= physical cores)
+
+curl localhost:8080/healthz                  # through Nginx
+open http://localhost:8080/leaderboard       # live leaderboard
+open http://localhost:3002                   # Grafana dashboard "Judge — Distributed Demo"
+open http://localhost:16686                  # Jaeger traces
+npm test                                     # unit + integration (integration needs the stack)
+
+# the demo: short timings, then every chaos step + verification
+export COMPOSE_ENV_FILES=.env,.env.demo
+docker compose up -d --scale api=3 --scale worker=4
+npm run demo                                 # ~7 min; or run scripts/chaos/<step>.sh one by one
+npm run reset -- --yes                       # wipe submissions, queue and leaderboard between runs
+```
+
+Ports, container names, credentials and every env var: [`LOCAL_SETUP.md`](LOCAL_SETUP.md).
+If ports 5432/6379 are taken locally, set `POSTGRES_HOST_PORT`/`REDIS_HOST_PORT` (see there).
+
+## Judging and scoring
+
+### Sandbox (one container per submission)
 
 | Constraint | Value | Purpose |
 |---|---|---|
@@ -124,229 +167,37 @@ rebuilt from Postgres by the reconciler.
   the k-th frequency. This avoids unfairly failing correct-but-differently-ordered
   answers.
 
----
-
-## 2. Edge Cases & Failure Handling
-
-| Scenario | Handling |
-|---|---|
-| Infinite loop / `while True` | The per-test CPU timer stops that test (`TIME_LIMIT_EXCEEDED`) and the run moves on; code that catches or disarms the timer still gets TLE from its measured CPU time, and `RLIMIT_CPU` kills it if it loops forever |
-| Memory overflow | `--memory=128m` + `--read-only` container; Docker OOM-kills the container, surfaced as `RUNTIME_ERROR` |
-| Memory/fork leaks, fork bombs | `--pids-limit=20` caps process count inside the container |
-| Malformed / non-JSON driver output | Caught explicitly, reported as `RUNTIME_ERROR: Malformed driver output` instead of crashing the worker |
-| Missing result for a test index (driver died mid-run) | Treated as a failure for that specific test only; remaining tests still evaluated |
-| Unsupported language | Rejected before a container is even spawned (`Unsupported language: ${language}`) |
-| Unknown `problemId` | Rejected at the API layer (`400`) before hitting the queue |
-| Process preemption / worker crash mid-job | The row stays `RUNNING` with a lease; BullMQ stall detection re-queues the job, and the next worker claims it once the lease expires. A second run can't double-commit: `commit_result` only commits once |
-| Concurrent submissions from the same user | `commit_result` max-merges inside one transaction, so the best score is right whatever order results arrive in (tested with 50 concurrent commits) |
-| Zero-score submissions | Explicitly **not** inserted into `submissions` — a broken/failed submission never creates or clobbers a leaderboard row |
-| Client retries a submit | Same `Idempotency-Key` returns the same submission; it is judged once |
-| Docker daemon, disk or database failure | `InfraError`: lease released, BullMQ retries with backoff; after the last attempt the row is `FAILED` / `SYSTEM_ERROR`, never a fake `RUNTIME_ERROR` |
-| High concurrency load | Workers × `WORKER_CONCURRENCY` (default 4) Docker executions, capped at one per physical core of the machine (a worker beyond that refuses to start); validated with `load_test.py` (500 concurrent submissions) and `npm run verify` (`docs/benchmarks.md`) |
-
----
-
-## 3. Access Control
-
-This is a hackathon/event-scoped prototype, so access control is deliberately minimal —
-noted here explicitly rather than overstated:
-
-- The API is **unauthenticated** — any client that has the URL can `POST /api/submit`.
-  There is no API key, session, or per-user rate limit at the HTTP layer.
-- `user_id` is **client-supplied** in the request body and trusted as-is; it is only
-  used as an upsert key against the `submissions` table, not as an identity/auth token.
-- Isolation is enforced at the **execution layer, not the API layer**: contestant code
-  can't affect other submissions or the host because of the Docker sandbox constraints
-  in §1 (no network, capped memory/CPU/PIDs, read-only filesystem), not because of
-  request-level auth.
-- Supabase access uses the **publishable (anon) key** from the client (`src/supabase.ts`),
-  scoped by the project's Row Level Security policies rather than a service-role key —
-  the service role key is never exposed to the API/worker process boundary that faces
-  the public internet.
-- **Known gap / next step**: a per-participant submission token or simple rate limit on
-  `/api/submit` would be the natural next hardening step for a longer-running or
-  higher-stakes deployment.
-
----
-
-## 4. Architecture Note: Why the Deployment Looks the Way It Does
-
-The original design (see whiteboard sketch in `/docs` if included) was:
-
-```
-Client → DormHost API server → Redis/BullMQ queue → Code evaluation workers (Docker) → Supabase
-```
-
-The actual deployed shape ended up **splitting the queue and the workers onto different
-infrastructure**, for reasons documented in §5 — in short: i was struggling to get DormHost (the API host) to create workers tha create docker containers and am not sure if its possible on the service, so only the machine running the PM2 worker processes are Docker-capable,
-and both sides talk to each other only through the shared Upstash Redis queue:
-
-```
-Client → DormHost (API only) → Upstash Redis (BullMQ queue) → Docker-capable worker host (PM2, 4 processes) → contest-judge container → Supabase
-```
-
----
-
-## 5. Struggles & How They Were Resolved
-
-### Deployment & infrastructure
-- **Shared queue confusion**: moving from local Redis to hosted Upstash Redis meant
-  the API and worker no longer had an implicit local-only boundary — a worker running
-  anywhere that pointed at the same `REDIS_URL` would start consuming the same BullMQ
-  queue. Early on, DormHost was running **both** the API and a worker
-  (`start.sh` originally launched `start:worker` and `start:api` together), so the
-  DormHost-hosted worker was pulling jobs off the same queue as the Docker-capable
-  workers.
-- That DormHost-hosted worker then failed every job with `spawn docker ENOENT`, because
-  DormHost's runtime has no Docker daemon available to it — it can host a Node process,
-  but it can't exec `docker run`.
-- **Fix**: split the two concerns explicitly — DormHost only ever runs `start:api`
-  (`npm run start:api`), and the judging workers run separately, under PM2, on a host
-  that actually has Docker. `REDIS_URL` is the only thing connecting them. The lesson
-  that stuck: *"hosted BullMQ worker"* and *"Docker-capable worker"* are two different
-  infrastructure requirements, and a platform that satisfies one doesn't imply it
-  satisfies the other.
-
-### Worker / queue debugging
-- Chased why only some submissions were being processed/persisted, and why total row
-  counts in `submissions` changed unpredictably between runs (5, 13, 17, 22...).
-  Root cause traced back to the shared-queue issue above — jobs were sometimes being
-  picked up by the Docker-incapable DormHost worker and failing silently from the
-  client's point of view.
-- Managing 4 PM2 worker processes (`WORKER_CONCURRENCY = 5` each) meant distinguishing
-  a genuine worker crash/restart from an ordinary handled job failure (`RUNTIME_ERROR`,
-  `TIME_LIMIT_EXCEEDED`) — the latter is expected and shouldn't be treated as an
-  incident. This came down to reading PM2 restart counts and logs (`pm2 logs`,
-  `pm2 list`) rather than inferring health from job outcomes.
-- Confirmed via `pm2 env` / process inspection that `PATH` and Docker availability
-  differed between hosts, which is what first pointed at the DormHost-worker theory.
-
-### Docker / judge debugging
-- Debugged an intermittent `spawn docker ENOENT` that turned out to be **environment-
-  dependent** (present on DormHost, absent on the Docker-capable host), not a bug in
-  `Dockerfile.judge` itself.
-- Verified Docker was actually installed and on `PATH` on the correct host with
-  `which docker` (`/usr/bin/docker`), and verified Node could spawn it successfully via
-  `execFile` in isolation before trusting the full worker pipeline.
-- Once confirmed the failure happened *before* the `contest-judge` image even started a
-  container, the search moved off `Dockerfile.judge` entirely and onto the host/
-  environment split — the actual fix.
-- At full load (4 workers × 5 concurrency), that's up to 20 simultaneous
-  `docker run` executions — validated deliberately rather than assumed safe.
-
-### Scoring / submissions
-- Designed partial scoring instead of all-or-nothing so a submission that fails a later
-  test case doesn't lose credit for the earlier ones it passed (see §1, "no early break").
-- Explicitly excluded `score === 0` submissions from ever being written to `submissions`,
-  so a broken run can't silently zero-out (or create noise around) a contestant's row.
-- Built the "is this attempt better?" comparison (`score`, then `instruction_count` as
-  tiebreaker) to reward efficiency, not just correctness, once a contestant is already
-  passing.
-- Some of the "missing" rows turned out to be intentional exclusions (zero-score
-  submissions), not lost data — this took cross-checking worker logs against the
-  `submissions` table to confirm.
-
-### Local vs. cloud testing
-- Rewrote `load_test.py` to target the deployed DormHost URL instead of `localhost:3000`.
-- Needed a way for evaluators to run the load test **without cloning the full repo**;
-  settled on piping the raw file straight from GitHub:
-  ```bash
-  curl -s https://raw.githubusercontent.com/bilalmohammed-prog/GDG_coding_contest/main/load_test.py | python3
-  ```
-- Hit Debian/Ubuntu's PEP 668 "externally-managed-environment" error installing
-  `httpx` globally; resolved by installing into a virtualenv or with
-  `pip install httpx --break-system-packages` on the evaluator's machine.
-
-### Process / tooling
-- Learned the PM2 basics for managing the worker fleet (`pm2 start`, `pm2 stop all`,
-  `pm2 restart all`, `pm2 logs`).
-- `./start.sh: Permission denied` on a fresh checkout — fixed with `chmod +x start.sh`
-  (git doesn't always preserve the executable bit across clone/upload).
-- Clarified the difference between `start.sh` (runs worker + API together, meant for a
-  single-host/all-in-one setup — not what's used in the final split deployment),
-  `npm start` (aliases to `start:api` only), `start:api`, and `start:worker`.
-- DormHost's deployment detection needed an actual `"start"` script in `package.json`
-  to recognize the project as a runnable Node service — added `"start": "npm run start:api"`.
-- Debugged Redis connection-string formatting, including a subtle bug where a trailing
-  quote got percent-encoded into the `REDIS_URL` env var itself (`%22`), which
-  `ioredis` failed to parse silently until traced back through the raw env value.
-
-**Overall**, the central lesson was architectural: a system built and tested locally
-with Docker available everywhere doesn't decompose cleanly the moment Redis, the API,
-and the workers get split across environments with different capabilities. Making that
-split explicit (API-only host vs. Docker-capable worker host, connected only via the
-Upstash queue) was the actual fix underlying most of the individual bugs above.
-
----
-
-## 6. Project Structure
+## Repository layout
 
 ```
 src/
-  shared/      config.ts (all env settings), db.ts (pg Pool), redis.ts (ioredis, Sentinel-aware),
-               queue.ts (BullMQ queue + enqueue)
-  api/         server.ts: POST /api/submit, GET /api/submission/:id, GET /healthz
+  shared/      config.ts (every env setting), db.ts, redis.ts (Sentinel-aware), queue.ts,
+               kafka.ts, metrics.ts (Prometheus), logger.ts (pino), tracing.ts + otel.ts
+  api/         server.ts (submit, status, health, metrics), rateLimit.ts (+ Lua bucket)
   worker/      worker.ts (claim -> judge -> commit), judge.ts (docker run + scoring),
-               driver.py.ts (driver script run inside the sandbox), errors.ts (InfraError, LeaseHeld)
-  reconciler/  reconciler.ts (re-queues lost / stuck submissions, deletes old outbox rows)
-  leaderboard/ consumer.ts (Kafka -> ZADD GT), rank.ts (packed rank value), store.ts,
-               ws.ts (page, snapshot API, WebSocket), rebuild.ts (rebuild / --check)
-  analytics/   consumer.ts + countEvent.lua (verdict counts, duplicates counted once)
-  problems/    types.ts (ProblemModule contract), index.ts (registry), topKFrequent.ts
-migrations/    numbered SQL files, applied by scripts/migrate.ts
-infra/redis/   redis.conf, sentinel.conf
-infra/kafka-connect/  Dockerfile (Kafka Connect + Debezium plugin), judge-outbox.json, register-connector.sh
-web/           leaderboard.html (live page)
-scripts/       migrate.ts, verify.ts, bench-db.ts, bench-events.ts, events-check.ts,
-               chaos/ (kill-worker.sh, kill-redis-primary.sh, stop-kafka.sh, kill-kafka-connect.sh)
+               driver.py.ts, capacity.ts (cores guard), fetchWatchdog.ts, errors.ts
+  reconciler/  reconciler.ts (re-queues lost / stuck work, outbox cleanup, state gauges)
+  leaderboard/ consumer.ts (Kafka -> ZADD GT), ws.ts (page + WebSocket), rebuild.ts
+  analytics/   consumer.ts (verdict counts, duplicates counted once)
+  problems/    the ProblemModule contract and the registered problems
+migrations/    numbered SQL files (claim_submission, commit_result, ...)
+infra/         nginx, redis + sentinel, kafka-connect (Debezium, JMX exporter),
+               prometheus (scrape config, alerts), grafana (provisioned dashboard)
+scripts/       verify.ts, reset.ts, migrate.ts, benchmarks, chaos/ (one script per demo step + run-all.sh)
 tests/         unit/ and integration/ (vitest)
-docker-compose.yml   postgres, redis-primary + 2 replicas, 3 sentinels, migrate, judge-image,
-                     api, worker, reconciler, kafka (+ topic init), kafka-connect (+ register),
-                     leaderboard, analytics
-Dockerfile.app       one Node image for api, worker, reconciler and migrate
-Dockerfile.judge     sandbox image (python:3.10-slim, pinned by digest)
-load_test.py         concurrent load test (up to 1000 submissions)
+docs/          benchmarks.md (every measured number), architecture diagram, history.md
 ```
 
-## 7. Configuration
+| Document | What it is |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | The design and why; §4 lists every failure case and how it's handled |
+| [`docs/benchmarks.md`](docs/benchmarks.md) | Measured numbers per phase, including what didn't work |
+| [`DEMO.md`](DEMO.md) | The live demo script, step by step |
+| [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) | The phases and their exit criteria |
+| [`LOCAL_SETUP.md`](LOCAL_SETUP.md) | Ports, env vars, troubleshooting |
+| [`docs/history.md`](docs/history.md) | The original hosted deployment and what was learned from it |
 
-Every setting comes from an env var read in `src/shared/config.ts` (`DATABASE_URL`,
-`REDIS_URL`, `WORKER_CONCURRENCY`, `CONTAINER_TIMEOUT_SECONDS`, `JOB_DIR`, …). The full
-table of variables, ports, container names and credentials is in **`LOCAL_SETUP.md`**.
-
-## 8. Running Locally
-
-Needs Docker with Compose v2, plus Node 22 for the tests. No cloud accounts or keys.
-
-```bash
-npm install
-docker compose up -d --build     # builds the images, migrates, starts everything
-WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4   # replicas behind Nginx (4 x 2 sandboxes fits 8 cores)
-curl localhost:8080/healthz      # {"ok":true}, through Nginx
-open http://localhost:8080/leaderboard   # live leaderboard (WebSocket)
-curl localhost:8083/connectors/judge-outbox/status   # Debezium connector: RUNNING
-
-npm test                         # unit + integration (integration needs the stack up)
-python load_test.py -n 500 --quiet   # load test (raise the per-IP limit first, see §10)
-scripts/rate-limit-burst.sh 20   # 20 submits from one user: 3 accepted, 17 rejected
-npm run verify                   # after a load run: nothing lost, best scores, events and leaderboard consistent
-npm run leaderboard:rebuild -- --check   # leaderboard vs submissions (without --check: rebuild it)
-docker compose logs -f worker
-docker compose down              # add -v to delete the database and queue data
-
-# chaos, each while a load test runs, then `npm run verify`
-scripts/chaos/kill-worker.sh         # SIGKILL a worker mid-judge, prints recovery time
-scripts/chaos/kill-redis-primary.sh  # kill the Redis primary, prints failover time
-scripts/chaos/stop-kafka.sh 120      # stop Kafka 2 min: judging continues, prints catch-up time
-scripts/chaos/kill-kafka-connect.sh  # SIGKILL Debezium: nothing lost, duplicates absorbed
-```
-
-If ports 5432 or 6379 are taken on your machine (a local Postgres or Redis), set
-`POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` and point `DATABASE_URL` at the new port for the
-tests and `REDIS_URL` at the new Redis port (the test setup stops if `DATABASE_URL` reaches
-a Postgres that rejects the compose credentials). See `LOCAL_SETUP.md`.
-
-## 9. API Reference
+## API reference
 
 **`POST /api/submit`**, with header `Idempotency-Key: <uuid>` (required; retrying with
 the same key returns the same submission)
@@ -380,7 +231,7 @@ Rejections: `429` (per-user or per-IP limit) or `503` (queue backlog full), both
 `status` is `PENDING`, `RUNNING`, `DONE` or `FAILED`. A `FAILED` submission has verdict
 `SYSTEM_ERROR`: the judge failed, not the contestant's code.
 
-## 10. Load Testing
+## Load testing
 
 Sends up to 1000 submissions (a mix of correct, inefficient, wrong, crashing and
 deliberately slow/hanging solutions) concurrently, polls each to a verdict, and prints
