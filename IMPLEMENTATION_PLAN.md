@@ -325,11 +325,11 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 
 ## Phase 6 — Stretch
 
-- [ ] **Demo recording (moved from Phase 5's exit criteria):** record a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other), cut a 60–90 s GIF of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`. Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`, 4 workers) and creates ~660 submissions.
 - [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
 - [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
 - [ ] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change.
 - [ ] **Second machine for the demo:** extra workers joined over Tailscale (`DEMO.md` Part F).
+- [ ] **Demo recording, last (moved from Phase 5's exit criteria):** after every other Phase 6 task, so the recording shows the finished system. Record a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other), cut a 60–90 s GIF of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`. Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`, 4 workers) and creates ~660 submissions.
 
 ---
 
