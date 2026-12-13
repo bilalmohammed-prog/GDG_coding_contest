@@ -17,3 +17,16 @@ export class LeaseHeld extends Error {
     this.name = 'LeaseHeld';
   }
 }
+
+/**
+ * The API accepted a submission (problem or language) that this worker doesn't know:
+ * the two run different versions (version skew, ARCHITECTURE.md §4.3). Not the
+ * contestant's fault, so never a verdict: an InfraError, retried with backoff, by when
+ * an up-to-date worker usually takes it.
+ */
+export class VersionSkew extends InfraError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VersionSkew';
+  }
+}

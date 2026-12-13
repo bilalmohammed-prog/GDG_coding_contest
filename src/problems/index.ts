@@ -12,3 +12,5 @@ export function getProblem(problemId: string): ProblemModule {
   }
   return problem;
 }
+// Languages the judge runs. The API rejects anything else; the worker checks again.
+export const SUPPORTED_LANGUAGES: ReadonlySet<string> = new Set(['python']);

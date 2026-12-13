@@ -561,6 +561,17 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Contestant code: infinite loop, fork bomb, memory blow-up, network access | Hostile or buggy code | Sandbox limits: CPU-time limit, 30 s container timeout, `--memory`, `--pids-limit`, `--network=none`, read-only FS | Normal verdict (TLE / runtime error), worker unaffected |
 | Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node of the same type (verdicts near the limit can differ on unlike hardware, §3.6 rule 4) |
 | Worker node scaled down mid-job | `SIGTERM` | Graceful shutdown finishes running containers; anything left is covered by the lease + stall detection | No lost work |
+| Version skew: the API accepted a problem or language this worker doesn't know | Different versions run at once (below) | The worker throws `VersionSkew`, an `InfraError`: release the lease, BullMQ retries with backoff (5, 10, 20, 40 s), by when an up-to-date worker usually takes it (`src/worker/precheck.ts`) | Judged late, never a wrong verdict. With no up-to-date worker within the retries: `FAILED` / `SYSTEM_ERROR`, replayable from the DLQ once fixed |
+
+**Version skew.** The API and the workers are separate programs that don't update at the same moment, so for a while the API can know a problem (or language) that some worker doesn't. Common ways it happens:
+
+- **Deploy order:** the API is shipped before the workers.
+- **Rolling update:** old and new workers run side by side for a short time, and any of them can take a job.
+- **Forgotten worker:** one on another machine (`DEMO.md` Part F) never got updated.
+- **Rollback:** the workers are reverted to an older version because of some other bug, while the API still offers the new problem.
+- **Stale image:** a worker restarts from an old cached build.
+
+Updating the workers before the API prevents the first two for new problems (deploy the workers with `scripts/k8s-up.sh`, and update the API only once their rollout has finished), but it relies on everyone getting the order right. Before Phase 6 the worker committed `RUNTIME_ERROR: Unknown problemId`, a permanent verdict on code that may be correct. Now a mistake costs a delay, not a wrong verdict: during a deploy different versions run at once, so a worker doesn't blame the contestant for something it doesn't know about.
 
 ### 4.4 Events (Debezium, Kafka, leaderboard)
 
@@ -608,6 +619,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
 - **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). The same happens on one machine that runs more sandbox CPU than it has physical cores: with 4 workers × 10 sandboxes × 0.5 CPU on the 12-thread laptop, 10 of 500 submissions crossed the 1.5 s limit that they passed at 1–2 workers (`docs/benchmarks.md`, Phase 3). Workers now refuse to start beyond one sandbox per physical core (§3.6 rule 4), so this needs `ALLOW_CPU_OVERSUBSCRIPTION=1`. Mixed core types (the laptop's performance and efficiency cores) remain: the check counts cores, not their speed. Scores (opcode counts) are unaffected.
 - **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
+- **Problems are code, not data.** Each problem is a TypeScript module (test cases plus output checking) built into both the API and the worker, so adding or changing one is a deploy: workers first, then the API (version skew, §4.3). Storing problems in the database would need the checkers to be data too (e.g. expected outputs or a checker image), a redesign outside the current scope.
 - **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 
 ---

@@ -10,7 +10,7 @@ import os from 'node:os';
 import util from 'node:util';
 import { DelayedError, Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
-import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
+import { PROBLEM_REGISTRY, SUPPORTED_LANGUAGES } from '../problems/index.js';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import type { SubmissionJob } from '../shared/queue.js';
@@ -22,6 +22,7 @@ import { contextFromTraceparent, SpanKind, withSpan } from '../shared/tracing.js
 import { checkCapacity, countWorkersOnNode, detectPhysicalCores, listWorkerPods, rankWorkerPods, waitForCapacity } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
 import { FetchWatchdog, startFetchWatchdog } from './fetchWatchdog.js';
+import { checkJudgeable } from './precheck.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
 
@@ -129,17 +130,6 @@ async function loadSubmission(id: string): Promise<SubmissionRow> {
   return row;
 }
 
-// Contestant-facing failures that need no sandbox: a verdict, committed once.
-function precheck(row: SubmissionRow): JudgeResult | null {
-  if (row.language !== 'python') {
-    return { status: 'RUNTIME_ERROR', output: '', error: `Unsupported language: ${row.language}`, instructions: 0, score: 0 };
-  }
-  if (!PROBLEM_REGISTRY[row.problem_id]) {
-    return { status: 'RUNTIME_ERROR', output: '', error: `Unknown problemId: ${row.problem_id}`, instructions: 0, score: 0 };
-  }
-  return null;
-}
-
 async function processSubmission(id: string, jlog: Logger): Promise<ProcessResult> {
   // A DB error here propagates: nothing is claimed yet, BullMQ retries.
   const status = await claim(id);
@@ -170,17 +160,15 @@ async function processSubmission(id: string, jlog: Logger): Promise<ProcessResul
   // the retry can claim at once instead of waiting for the lease to expire.
   try {
     const row = await loadSubmission(id);
-    let result = precheck(row);
-    if (!result) {
-      const endJudge = metrics.judgeDuration.startTimer();
-      const problem = getProblem(row.problem_id);
-      result = await withSpan('sandbox run', { attributes: { 'judge.problem': row.problem_id } }, async (span) => {
-        const r = await judgeSubmission({ submissionId: id, code: row.code, problem });
-        span.setAttributes({ 'judge.verdict': r.status, 'judge.score': r.score, 'judge.instructions': r.instructions });
-        return r;
-      });
-      endJudge();
-    }
+    // Unknown problem or language: version skew, retried (precheck.ts), never a verdict.
+    const problem = checkJudgeable(row, PROBLEM_REGISTRY, SUPPORTED_LANGUAGES);
+    const endJudge = metrics.judgeDuration.startTimer();
+    const result = await withSpan('sandbox run', { attributes: { 'judge.problem': row.problem_id } }, async (span) => {
+      const r = await judgeSubmission({ submissionId: id, code: row.code, problem });
+      span.setAttributes({ 'judge.verdict': r.status, 'judge.score': r.score, 'judge.instructions': r.instructions });
+      return r;
+    });
+    endJudge();
 
     const { rows } = await db.query<{ committed: boolean }>(
       'SELECT commit_result($1, $2, $3, $4, $5) AS committed',
