@@ -361,7 +361,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
 
-**Autoscaling:** The number of workers scales with queue depth (KEDA `redis` scaler on Kubernetes, or a simple script with Docker Compose).
+**Autoscaling:** The number of workers scales with queue depth: KEDA's Prometheus scaler on Kubernetes (Phase 6), reading the reconciler's `queue_jobs` gauge for waiting + prioritized + active + delayed jobs, or a simple script with Docker Compose. Counting active jobs keeps it from scaling to zero mid-job; reading BullMQ's counts instead of its Redis keys keeps it independent of BullMQ's key layout. The pod grace period exceeds the worker's own forced exit (container timeout + 15 s), so a scale-down drains jobs instead of killing them.
 
 ---
 
@@ -711,9 +711,9 @@ The change is small. Supabase code lives only in `src/supabase.ts` and the resul
 
 ### 7.3 Optional: a live public URL
 
-To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services.
+To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services. **Deferred** (Phase 6). Going public needs more than TLS: an override that publishes only Caddy's ports (Docker's iptables rules bypass `ufw`), Nginx taking the client address from Caddy (otherwise every visitor shares one per-IP rate-limit bucket), and lower limits, since submissions are unauthenticated. Details in `IMPLEMENTATION_PLAN.md` Phase 6.
 
-**Stretch:** Kubernetes (kind / k3d) with KEDA autoscaling workers on Redis queue depth.
+**Stretch:** Kubernetes on a local k3d cluster for the stateless services only (API, workers, reconciler; stateful services stay in Compose): rolling worker updates under load, and KEDA scaling workers on queue depth to show the system survives worker churn. The nodes use the host's Docker socket for sandboxes, which is a local-only choice.
 
 ---
 
@@ -753,4 +753,4 @@ The task-by-task plan, with exit criteria for each phase, is in [`IMPLEMENTATION
 | 3. Scale | Nginx + N APIs + N workers, distributed rate limiter, backpressure, scaling benchmark | Throughput scales with worker count; limits hold across replicas |
 | 4. Events | Kafka, Debezium outbox connector, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly |
 | 5. Operations & demo | Prometheus, Grafana, OTel tracing, structured logs, chaos suite, `verify` script, demo mode | The `DEMO.md` rehearsal passes; end-to-end trace for one submission |
-| 6. Stretch | Same compose file on one cloud VM; Kubernetes + KEDA | Public demo link; workers autoscale on queue depth |
+| 6. Stretch | Kubernetes (local k3d) + KEDA, out-of-process measurement, demo recording; public URL deferred | Rolling worker update mid-load loses 0 submissions; workers scale on queue depth without losing jobs |
