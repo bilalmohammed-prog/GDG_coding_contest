@@ -7,6 +7,9 @@ import { Redis } from 'ioredis';
 import type { RedisOptions } from 'ioredis';
 import { config } from './config.js';
 import type { Config } from './config.js';
+import { getLogger } from './logger.js';
+
+const log = getLogger('redis');
 
 // ioredis's constructor types `replyMapping` more narrowly than RedisOptions does, which
 // clashes under exactOptionalPropertyTypes; we never set it.
@@ -43,13 +46,44 @@ export function redisOptions(role: RedisRole, cfg: Config = config): Options {
   };
 }
 
-export function createRedis(role: RedisRole, cfg: Config = config): Redis {
+// What to do when a client ends without being asked to: by default, exit so Docker
+// restarts the service (every app service has `restart: unless-stopped`).
+export type LostRedisHandler = (role: RedisRole) => void;
+
+export const exitOnLostRedis: LostRedisHandler = (role) => {
+  log.fatal({ role }, 'redis client closed for good (not by us); exiting so the service restarts');
+  // Let pino flush the line first.
+  setTimeout(() => process.exit(1), 100).unref();
+};
+
+export function createRedis(role: RedisRole, cfg: Config = config, onLost: LostRedisHandler = exitOnLostRedis): Redis {
   const options = redisOptions(role, cfg);
   const client = cfg.redisSentinels.length === 0
     ? new Redis(cfg.redisUrl, options)
     : new Redis(options);
   // Without a listener, ioredis logs every reconnect error as unhandled. Log tersely.
-  client.on('error', (err: Error) => console.error(`[redis] ${role}: ${err.message}`));
+  client.on('error', (err: Error) => log.error({ role, err: err.message }, 'redis connection error'));
+
+  // ioredis retries forever, so a client only reaches `end` when someone closes it.
+  // When that isn't us, it's the ioredis Sentinel race seen in the Phase 5 demo: a
+  // failover's +switch-master closes the connector during a Sentinel lookup, the
+  // lookup then fails with "Connection is closed" and the client stays `end` for good
+  // (the leaderboard crash-looped on it for 20 min while its healthcheck passed).
+  // Restarting is the only way out, so exit and let Docker do it.
+  let closedByUs = false;
+  const quit = client.quit.bind(client);
+  const disconnect = client.disconnect.bind(client);
+  client.quit = ((...args: Parameters<Redis['quit']>) => {
+    closedByUs = true;
+    return quit(...args);
+  }) as Redis['quit'];
+  client.disconnect = (reconnect = false) => {
+    if (!reconnect) closedByUs = true;
+    disconnect(reconnect);
+  };
+  client.on('end', () => {
+    if (!closedByUs) onLost(role);
+  });
   return client;
 }
 

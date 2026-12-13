@@ -115,6 +115,7 @@ async function serve(deps: Partial<Omit<RateLimitDeps, 'cfg'>> & { cfg?: Partial
       ...deps.cfg,
     },
     ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.onReject ? { onReject: deps.onReject } : {}),
   });
   app.post('/submit', limiter, (_req, res) => { res.status(202).json({ ok: true }); });
   const server: Server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
@@ -144,6 +145,21 @@ describe('rate-limit middleware', () => {
     // Another user is unaffected.
     expect((await post(h.url, user + 1)).status).toBe(202);
     await h.close();
+  });
+
+  it('reports each refusal once, by layer (rate_limit_rejections_total)', async () => {
+    const rejected: string[] = [];
+    let waiting = 0;
+    const h = await serve({ waitingCount: async () => waiting, onReject: (layer) => rejected.push(layer) });
+    const user = randomInt(1_000_000, 2_000_000_000);
+    for (let i = 0; i < 4; i++) await post(h.url, user);
+    expect(rejected).toEqual(['user']);
+    await h.close();
+    waiting = 1000;
+    const full = await serve({ waitingCount: async () => waiting, onReject: (layer) => rejected.push(layer) });
+    expect((await post(full.url, user + 1)).status).toBe(503);
+    expect(rejected).toEqual(['user', 'backpressure']);
+    await full.close();
   });
 
   it('per IP: many user ids from one address share one bucket', async () => {

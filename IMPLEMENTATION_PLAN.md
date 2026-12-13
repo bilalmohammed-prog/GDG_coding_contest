@@ -107,7 +107,7 @@ Dockerfile.judge
   - unit tests for scoring and `answersMatch`
   - one integration test that submits a known-correct and a known-wrong solution to the running stack and checks the verdicts
 - [x] Run `load_test.py` against the local stack. **Record the baseline:** throughput, p50/p95 time to verdict, error count.
-- [x] Update `Readme`: how to run locally.
+- [x] Update `README.md`: how to run locally.
 
 ### Exit criteria
 - `docker compose up` runs the judge with no cloud accounts or keys.
@@ -288,42 +288,44 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 
 ### Tasks
 
-- [ ] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue).
+- [x] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue). Closed, not reproduced: per-hop timing built (`TIMING=1`), 0 stalls in 3 × 500, 0 TCP retransmits (`docs/benchmarks.md`).
 
 **5.1 Metrics**
-- [ ] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
+- [x] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
   - lease takeovers
   - duplicate commits
   - reconciler re-queues
   - oldest PENDING age
-- [ ] Debezium lag via Kafka Connect's JMX metrics (JMX exporter), and replication-slot size via `postgres_exporter`.
-- [ ] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
+- [x] Debezium lag via Kafka Connect's JMX metrics (JMX exporter), and replication-slot size via `postgres_exporter`.
+- [x] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
 
 **5.2 Dashboards, tracing, logs**
-- [ ] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).
-- [ ] OpenTelemetry:
+- [x] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).
+- [x] OpenTelemetry:
   - API → BullMQ job data (`traceparent`) → worker → `event_outbox` (store `traceparent`; have Debezium's outbox router put it in a Kafka header) → leaderboard consumer
   - Jaeger in compose
-- [ ] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
+- [x] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
 
 **5.3 Demo tooling**
-- [ ] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.
-- [ ] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
-- [ ] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
-- [ ] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
+- [x] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.
+- [x] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
+- [x] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
+- [x] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
 
-- [ ] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.)
+- [x] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.) Done: `DEMO.md` now calls the scripts only.
 
 ### Exit criteria
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.
 - One submission's trace in Jaeger crosses every service.
-- Screen recording, screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
-- `Readme` rewritten: what it is, the architecture diagram, how to run it, the demo GIF and the numbers.
+- Screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
+- `README.md` rewritten: what it is, the architecture diagram, how to run it and the numbers.
+- (The screen recording and demo GIF moved to Phase 6 on 2026-12-13: recorded later, nothing depends on them.)
 
 ---
 
 ## Phase 6 — Stretch
 
+- [ ] **Demo recording (moved from Phase 5's exit criteria):** record a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other), cut a 60–90 s GIF of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`. Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`, 4 workers) and creates ~660 submissions.
 - [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
 - [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
 - [ ] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change.

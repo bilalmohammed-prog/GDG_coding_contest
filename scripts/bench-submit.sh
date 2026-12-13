@@ -12,6 +12,10 @@
 # limiter on : every layer runs at full cost but never rejects (huge buckets/threshold)
 # limiter off: all three layers disabled
 # direct     : bypasses Nginx (1 API only, published on 127.0.0.1:8081 by an override)
+#
+# TIMING=1 (nginx mode): per-hop timing per run, for the burst-stall investigation.
+# Saves the client CSV, Nginx's timing log and host TCP counter deltas (nstat) to
+# tmp/bench-timing-<time>/ and prints scripts/analyze-timing.py's breakdown.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 label=$1 mode=$2 apis=$3 limiter=$4 n=$5 runs=$6 pause=${7:-3}
@@ -51,8 +55,21 @@ docker compose stop reconciler >/dev/null 2>&1
 docker compose "${files[@]}" up -d --scale api="$apis" --scale worker=0 >/dev/null 2>&1
 sleep 10
 
+timing_dir=""
+if [ "${TIMING:-0}" = 1 ]; then
+  timing_dir=tmp/bench-timing-$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$timing_dir"
+  echo "[bench] per-hop timing on: $timing_dir"
+fi
+tcp_counters="TcpExtTCPSynRetrans TcpRetransSegs TcpExtTCPTimeouts TcpExtListenOverflows TcpExtListenDrops TcpExtTCPReqQFullDrop TcpExtTCPBacklogDrop"
+
 for r in $(seq 1 "$runs"); do
   sleep "$pause"
+  if [ -n "$timing_dir" ]; then
+    docker compose exec -T nginx sh -c ': > /var/log/nginx/timing.log'
+    nstat -n >/dev/null  # reset the deltas
+    export JUDGE_TIMING_CSV=$timing_dir/run$r-client.csv
+  fi
   out=$(python3 load_test.py --submit-only --quiet -n "$n" --url "$url" 2>&1)
   rps=$(echo "$out" | awk -F: '/API Throughput/{gsub(/[^0-9.]/,"",$2); print $2}')
   lat=$(echo "$out" | sed -n 's/^Submit latency *: //p')
@@ -60,4 +77,12 @@ for r in $(seq 1 "$runs"); do
   tw_server=$(ss -Htan state time-wait "( sport = :${url##*:} )" | wc -l)
   tw_client=$(ss -Htan state time-wait "( dport = :${url##*:} )" | wc -l)
   echo "[bench] $label run$r: $rps req/s | $lat | $codes | TIME_WAIT after: server-side $tw_server, client-side $tw_client"
+  if [ -n "$timing_dir" ]; then
+    nstat -z $tcp_counters > "$timing_dir/run$r-nstat.txt" 2>&1
+    sleep 1  # Nginx writes its log lines as each request ends
+    docker compose exec -T nginx cat /var/log/nginx/timing.log > "$timing_dir/run$r-nginx.log"
+    echo "[bench]   host TCP counters during run$r: $(grep -v '^#' "$timing_dir/run$r-nstat.txt" | awk '{printf "%s=%s ", $1, $2}')"
+    python3 scripts/analyze-timing.py "$timing_dir/run$r-client.csv" "$timing_dir/run$r-nginx.log" | sed 's/^/[bench]   /'
+  fi
 done
+unset JUDGE_TIMING_CSV

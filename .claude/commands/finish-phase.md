@@ -11,7 +11,7 @@ Finish **Phase $ARGUMENTS** of the distributed-judge rewrite.
 4. **Record numbers** in `docs/benchmarks.md` under this phase: throughput, p50/p95, error counts and whatever else the phase measures, compared with the previous phase and the Phase 0 baseline.
 5. **Check the docs still match the code:**
    - `ARCHITECTURE.md` (and the diagram, if affected) reflects what was built.
-   - `Readme` is updated if how to run the system changed.
+   - `README.md` is updated if how to run the system changed.
    - List any differences, and fix the docs in this branch.
 6. **Summarise for the PR:** what was built, the exit-criteria results, the numbers, and any decisions that changed and why.
 7. **Ask before merging, tagging or pushing.** Suggest the tag `v0.<N>`.

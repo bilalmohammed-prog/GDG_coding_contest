@@ -8,23 +8,33 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import util from 'node:util';
-import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
 import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import type { SubmissionJob } from '../shared/queue.js';
+import { getLogger } from '../shared/logger.js';
+import type { Logger } from '../shared/logger.js';
+import { initMetrics, startMetricsServer, workerMetrics } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
+import { contextFromTraceparent, SpanKind, withSpan } from '../shared/tracing.js';
 import { checkCapacity, countWorkersOnNode, detectPhysicalCores } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
+import { FetchWatchdog, startFetchWatchdog } from './fetchWatchdog.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
+
+const log = getLogger('worker');
+initMetrics('worker');
+const metrics = workerMetrics();
+metrics.concurrency.set(config.workerConcurrency);
 
 // Lease > container timeout + start-up and DB time (CLAUDE.md invariant #5).
 const LEASE_MARGIN_SECONDS = 15;
 if (config.leaseSeconds <= config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS) {
-  console.error(
-    `[worker] LEASE_SECONDS (${config.leaseSeconds}) must exceed CONTAINER_TIMEOUT_SECONDS ` +
+  log.fatal(
+    `LEASE_SECONDS (${config.leaseSeconds}) must exceed CONTAINER_TIMEOUT_SECONDS ` +
     `(${config.containerTimeoutSeconds}) + ${LEASE_MARGIN_SECONDS}s, or slow jobs get taken over`,
   );
   process.exit(1);
@@ -38,14 +48,14 @@ async function checkJudgeImage(): Promise<void> {
     const { stdout } = await util.promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', config.judgeImage]);
     id = stdout.trim();
   } catch (err) {
-    console.error(`[worker] cannot inspect judge image ${config.judgeImage}: ${(err as Error).message}`);
+    log.fatal({ image: config.judgeImage, err: (err as Error).message }, 'cannot inspect judge image');
     process.exit(1);
   }
   if (config.judgeImageId && id !== config.judgeImageId) {
-    console.error(`[worker] judge image ${config.judgeImage} is ${id}, expected JUDGE_IMAGE_ID=${config.judgeImageId}`);
+    log.fatal({ image: config.judgeImage, id, expected: config.judgeImageId }, 'judge image differs from JUDGE_IMAGE_ID');
     process.exit(1);
   }
-  console.log(`[worker] judge image ${config.judgeImage} = ${id}`);
+  log.info({ image: config.judgeImage, id }, 'judge image');
 }
 await checkJudgeImage();
 
@@ -62,10 +72,10 @@ async function checkNodeCapacity(): Promise<void> {
   });
   const detail = `(cores: ${coreSource}; workers: ${workerSource})`;
   if (!result.ok) {
-    console.error(`[worker] refusing to start: ${result.message} ${detail}`);
+    log.fatal(`refusing to start: ${result.message} ${detail}`);
     process.exit(1);
   }
-  (result.sandboxes > cores ? console.warn : console.log)(`[worker] capacity: ${result.message} ${detail}`);
+  log[result.sandboxes > cores ? 'warn' : 'info'](`capacity: ${result.message} ${detail}`);
 }
 await checkNodeCapacity();
 
@@ -75,8 +85,8 @@ await checkNodeCapacity();
 // match on the `hostname:` prefix.
 export const WORKER_ID = `${os.hostname()}:${process.pid}:${randomBytes(4).toString('hex')}`;
 
-type ClaimStatus = 'CLAIMED' | 'DONE' | 'RUNNING' | 'FAILED' | 'PENDING' | 'MISSING';
-type SubmissionRow = { code: string; language: string; problem_id: string; lease_until: Date | null };
+type ClaimStatus = 'CLAIMED' | 'TAKEN_OVER' | 'DONE' | 'RUNNING' | 'FAILED' | 'PENDING' | 'MISSING';
+type SubmissionRow = { code: string; language: string; problem_id: string; lease_until: Date | null; created_at: Date };
 
 export type ProcessResult =
   | { outcome: 'committed'; result: JudgeResult }
@@ -92,7 +102,7 @@ async function claim(id: string): Promise<ClaimStatus> {
 
 async function loadSubmission(id: string): Promise<SubmissionRow> {
   const { rows } = await db.query<SubmissionRow>(
-    'SELECT code, language, problem_id, lease_until FROM submission_log WHERE id = $1', [id],
+    'SELECT code, language, problem_id, lease_until, created_at FROM submission_log WHERE id = $1', [id],
   );
   const row = rows[0];
   if (!row) throw new InfraError(`Submission ${id} vanished after claim`);
@@ -110,14 +120,20 @@ function precheck(row: SubmissionRow): JudgeResult | null {
   return null;
 }
 
-async function processSubmission(id: string): Promise<ProcessResult> {
+async function processSubmission(id: string, jlog: Logger): Promise<ProcessResult> {
   // A DB error here propagates: nothing is claimed yet, BullMQ retries.
   const status = await claim(id);
   switch (status) {
     case 'CLAIMED':
       break;
+    case 'TAKEN_OVER':
+      // The previous holder's lease expired: it died, froze or lost its connection.
+      metrics.leaseTakeovers.inc();
+      jlog.info('took over an expired lease');
+      break;
     case 'DONE':
-      console.log(`[worker] ${id} already DONE, skipping`);
+      jlog.info('already DONE, skipping');
+      metrics.jobs.inc({ outcome: 'skipped', verdict: '' });
       return { outcome: 'skipped' };
     case 'RUNNING': {
       const { lease_until } = await loadSubmission(id);
@@ -134,8 +150,17 @@ async function processSubmission(id: string): Promise<ProcessResult> {
   // the retry can claim at once instead of waiting for the lease to expire.
   try {
     const row = await loadSubmission(id);
-    const result = precheck(row)
-      ?? await judgeSubmission({ submissionId: id, code: row.code, problem: getProblem(row.problem_id) });
+    let result = precheck(row);
+    if (!result) {
+      const endJudge = metrics.judgeDuration.startTimer();
+      const problem = getProblem(row.problem_id);
+      result = await withSpan('sandbox run', { attributes: { 'judge.problem': row.problem_id } }, async (span) => {
+        const r = await judgeSubmission({ submissionId: id, code: row.code, problem });
+        span.setAttributes({ 'judge.verdict': r.status, 'judge.score': r.score, 'judge.instructions': r.instructions });
+        return r;
+      });
+      endJudge();
+    }
 
     const { rows } = await db.query<{ committed: boolean }>(
       'SELECT commit_result($1, $2, $3, $4, $5) AS committed',
@@ -143,19 +168,24 @@ async function processSubmission(id: string): Promise<ProcessResult> {
     );
     const committed = rows[0]!.committed;
     if (!committed) {
-      console.warn(`[worker] duplicate run for ${id}: already committed, result discarded`);
+      metrics.duplicateCommits.inc();
+      metrics.jobs.inc({ outcome: 'duplicate', verdict: result.status });
+      jlog.warn('duplicate run: commit_result returned false (already DONE), result discarded');
       return { outcome: 'duplicate', result };
     }
-    console.log(`[worker] ${id}: ${result.status} score=${result.score} instructions=${result.instructions}`);
+    metrics.jobs.inc({ outcome: 'committed', verdict: result.status });
+    metrics.timeToVerdict.observe((Date.now() - row.created_at.getTime()) / 1000);
+    jlog.info({ verdict: result.status, score: result.score, instructions: result.instructions }, 'committed');
     return { outcome: 'committed', result };
   } catch (err) {
+    metrics.infraErrors.inc({ kind: (err as Error).name });
     const released = await db.query<{ ok: boolean }>('SELECT release_submission($1, $2) AS ok', [id, WORKER_ID])
       .then((r) => r.rows[0]?.ok ?? false)
       .catch((releaseErr: Error) => {
-        console.error(`[worker] could not release ${id}: ${releaseErr.message}`);
+        jlog.error({ err: releaseErr.message }, 'could not release lease');
         return false;
       });
-    console.error(`[worker] ${id} failed (${(err as Error).name}, released=${released}): ${(err as Error).message}`);
+    jlog.error({ errName: (err as Error).name, err: (err as Error).message, released }, 'attempt failed');
     throw err;
   }
 }
@@ -166,17 +196,51 @@ async function processSubmission(id: string): Promise<ProcessResult> {
 // has committed (claim returns DONE) or died (claim succeeds).
 const LEASE_RETRY_SLACK_MS = 1_000;
 
+// Trace context: from the job (set by the API), else from the row (a job re-added by
+// the reconciler carries none). One small primary-key read, only for those jobs.
+async function traceparentFor(job: Job<SubmissionJob>): Promise<string | null> {
+  if (job.data.traceparent) return job.data.traceparent;
+  const { rows } = await db.query<{ traceparent: string | null }>(
+    'SELECT traceparent FROM submission_log WHERE id = $1', [job.data.submissionId],
+  );
+  return rows[0]?.traceparent ?? null;
+}
+
 async function processJob(job: Job<SubmissionJob>, token?: string): Promise<ProcessResult> {
+  const id = job.data.submissionId;
+  const attempt = job.attemptsMade + 1;
+  const jlog = log.child({ submissionId: id, workerId: WORKER_ID, attempt });
+  fetchWatchdog.jobStarted();
+  metrics.active.inc();
   try {
-    return await processSubmission(job.data.submissionId);
-  } catch (err) {
-    if (!(err instanceof LeaseHeld)) throw err;
-    const retryAt = (err.leaseUntil?.getTime() ?? Date.now() + config.jobBackoffMs) + LEASE_RETRY_SLACK_MS;
-    console.log(`[worker] ${job.data.submissionId} leased elsewhere, retrying at ${new Date(retryAt).toISOString()}`);
-    await job.moveToDelayed(retryAt, token);
-    throw new DelayedError();
+    const parent = contextFromTraceparent(await traceparentFor(job));
+    return await withSpan('judge submission', {
+      kind: SpanKind.CONSUMER,
+      parent,
+      attributes: { 'submission.id': id, 'worker.id': WORKER_ID, 'job.attempt': attempt },
+      // Waiting out another worker's lease is normal flow, not a failed span.
+      isError: (err) => !(err instanceof DelayedError),
+    }, async (span) => {
+      try {
+        const result = await processSubmission(id, jlog);
+        span.setAttribute('judge.outcome', result.outcome);
+        return result;
+      } catch (err) {
+        if (!(err instanceof LeaseHeld)) throw err;
+        const retryAt = (err.leaseUntil?.getTime() ?? Date.now() + config.jobBackoffMs) + LEASE_RETRY_SLACK_MS;
+        span.setAttribute('judge.outcome', 'lease-held');
+        jlog.info({ retryAt: new Date(retryAt).toISOString() }, 'leased elsewhere, delayed until the lease expires');
+        await job.moveToDelayed(retryAt, token);
+        throw new DelayedError();
+      }
+    });
+  } finally {
+    metrics.active.dec();
+    fetchWatchdog.jobEnded();
   }
 }
+
+const fetchWatchdog = new FetchWatchdog(config.fetchStallSeconds * 1000, config.workerConcurrency);
 
 export const worker = new Worker<SubmissionJob, ProcessResult>(
   config.queueName,
@@ -198,26 +262,57 @@ worker.on('failed', (job, err) => {
     if (state !== 'failed') return; // will be retried
     const id = job.data.submissionId;
     const reason = `${err.name}: ${err.message}`.slice(0, 2000);
+    metrics.deadLettered.inc();
     const { rows } = await db.query<{ ok: boolean }>('SELECT mark_failed($1, $2, $3) AS ok', [id, 'SYSTEM_ERROR', reason]);
-    console.error(`[worker] ${id} FAILED after ${job.attemptsMade} attempts (marked=${rows[0]?.ok}): ${reason}`);
+    log.error({ submissionId: id, workerId: WORKER_ID, attempt: job.attemptsMade, marked: rows[0]?.ok, reason }, 'FAILED: attempts used up (dead-lettered)');
   })().catch((markErr: Error) => {
     // Row stays RUNNING/PENDING; the reconciler's attempts cap marks it FAILED.
-    console.error(`[worker] could not mark ${job.data.submissionId} FAILED: ${markErr.message}`);
+    log.error({ submissionId: job.data.submissionId, workerId: WORKER_ID, err: markErr.message }, 'could not mark FAILED');
   });
 });
 
 // BullMQ's own (duplicated) connections report through this event; without a listener
 // every reconnect during a Redis failover prints a full stack trace.
-worker.on('error', (err) => console.error(`[worker] queue connection: ${err.message}`));
+worker.on('error', (err) => log.error({ workerId: WORKER_ID, err: err.message }, 'queue connection error'));
 
-worker.on('ready', () => console.log(`[worker] ${WORKER_ID} ready, concurrency=${config.workerConcurrency}, lease=${config.leaseSeconds}s, redis: ${describeRedis()}`));
+worker.on('ready', () => log.info({ workerId: WORKER_ID, concurrency: config.workerConcurrency, leaseSeconds: config.leaseSeconds, redis: describeRedis() }, 'ready'));
+
+const metricsServer = startMetricsServer(config.metricsPort);
+
+// Restart this worker if its fetch loop wedges (src/worker/fetchWatchdog.ts). The
+// waiting count goes through a separate fail-fast connection, so a Redis outage
+// skips the check instead of hanging it.
+if (config.fetchStallSeconds > 0) {
+  const watchQueue = new Queue(config.queueName, { connection: createRedis('command') });
+  watchQueue.on('error', () => {}); // reported by the connection's own listener
+  startFetchWatchdog({
+    watchdog: fetchWatchdog,
+    intervalMs: 5_000,
+    waitingCount: () => watchQueue.getWaitingCount(),
+    onStalled: ({ waiting, active, idleMs }) => {
+      log.error(
+        { workerId: WORKER_ID, waiting, active, concurrency: config.workerConcurrency, idleSeconds: Math.round(idleMs / 1000) },
+        'fetch loop stalled: jobs are waiting but this worker takes none; restarting',
+      );
+      void exitAfterClose(1, 'fetch watchdog');
+    },
+  });
+}
 
 // Graceful shutdown: close() waits for running jobs (and their containers) to finish.
-async function shutdown(signal: string) {
-  console.log(`[worker] ${signal} received, finishing running jobs`);
-  await worker.close();
-  await db.end();
-  process.exit(0);
+// For the watchdog, close() may itself hang on the wedged connection: exit after the
+// longest a running job can take. Anything cut short is recovered by lease expiry.
+async function exitAfterClose(code: number, reason: string) {
+  log.info({ reason, workerId: WORKER_ID }, 'shutting down, finishing running jobs');
+  // With no job running there's nothing to wait for (a wedged close() would only
+  // delay the restart): 5 s. Otherwise the longest a running job can take.
+  const limitMs = fetchWatchdog.activeJobs === 0 ? 5_000 : (config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS) * 1000;
+  const forced = new Promise<'forced'>((resolve) => setTimeout(() => resolve('forced'), limitMs).unref());
+  const result = await Promise.race([worker.close().then(() => 'closed' as const), forced]);
+  if (result === 'forced') log.warn({ workerId: WORKER_ID, limitMs }, 'close did not finish in time; exiting anyway');
+  metricsServer.close();
+  await Promise.race([db.end(), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
+  process.exit(code);
 }
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
-process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void exitAfterClose(0, 'SIGTERM'));
+process.on('SIGINT', () => void exitAfterClose(0, 'SIGINT'));

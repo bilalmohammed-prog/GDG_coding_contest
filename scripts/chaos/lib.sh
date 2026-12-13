@@ -53,4 +53,36 @@ host_env() {
   export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@localhost:${POSTGRES_HOST_PORT:-5432}/judge}"
   export REDIS_URL="${REDIS_URL:-redis://localhost:${REDIS_HOST_PORT:-6379}}"
   export KAFKA_BROKERS="${KAFKA_BROKERS:-localhost:${KAFKA_HOST_PORT:-9094}}"
+  # Host tools import service modules that log through pino: warnings and errors only.
+  export LOG_LEVEL="${LOG_LEVEL:-warn}"
+}
+
+# Demo tooling (Phase 5) ---------------------------------------------------------------
+
+# Instant Prometheus query -> first value (rounded), or 0 when empty / unreachable.
+prom() {
+  curl -fsS "localhost:${PROMETHEUS_HOST_PORT:-9090}/api/v1/query" --data-urlencode "query=$1" 2>/dev/null \
+    | python3 -c 'import sys, json; r = json.load(sys.stdin)["data"]["result"]; print(round(float(r[0]["value"][1]), 2) if r else 0)' 2>/dev/null \
+    || echo 0
+}
+
+# Instant Prometheus query -> "label=value" lines, one per series.
+prom_by() {
+  curl -fsS "localhost:${PROMETHEUS_HOST_PORT:-9090}/api/v1/query" --data-urlencode "query=$1" 2>/dev/null \
+    | python3 -c '
+import sys, json
+label = sys.argv[1]
+for r in sorted(json.load(sys.stdin)["data"]["result"], key=lambda r: r["metric"].get(label, "")):
+    print("%s=%g" % (r["metric"].get(label, "?"), round(float(r["value"][1]), 1)))' "$2" 2>/dev/null || true
+}
+
+# The env value a container was started with (e.g. LEASE_SECONDS of a worker).
+container_env() {
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" | sed -n "s/^$2=//p"
+}
+
+# BullMQ queue depth as the reconciler reports it: waiting / active / delayed.
+queue_depth() {
+  printf 'waiting=%s active=%s delayed=%s' \
+    "$(prom 'max(queue_jobs{state="waiting"})')" "$(prom 'max(queue_jobs{state="active"})')" "$(prom 'max(queue_jobs{state="delayed"})')"
 }

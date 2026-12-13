@@ -8,6 +8,9 @@ import type { Redis } from 'ioredis';
 import type pg from 'pg';
 import type { JudgedEvent } from '../shared/kafka.js';
 import { INSTRUCTION_SLOT, rankValue, unpackRank } from './rank.js';
+import { getLogger } from '../shared/logger.js';
+
+const log = getLogger('leaderboard');
 
 export const KEY_PREFIX = 'leaderboard:';
 // Every function takes the prefix as its last argument (default KEY_PREFIX), so tests
@@ -25,7 +28,7 @@ export function entryFor(e: JudgedEvent): Entry | null {
   if (e.instructions >= INSTRUCTION_SLOT) {
     // Can't be packed exactly. Never seen in practice (a 30 s sandbox runs far fewer
     // opcodes); verify would flag the mismatch.
-    console.error(`[leaderboard] ${e.submissionId}: ${e.instructions} instructions exceed the packing range, skipped`);
+    log.error(`${e.submissionId}: ${e.instructions} instructions exceed the packing range, skipped`);
     return null;
   }
   return { userId: e.userId, rank: rankValue(e.score, e.instructions) };

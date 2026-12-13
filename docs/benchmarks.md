@@ -334,7 +334,7 @@ So Phase 0 – 2's "API throughput" figures (125 – 134 req/s) measured this cl
 machine that was also judging; they say little about the API. They stay as recorded, for
 comparison under the same method.
 
-**4. Burst stalls: open.** With the fixed client, some runs of 500 had a stall: p95 1.6 –
+**4. Burst stalls: closed, not reproduced.** With the fixed client, some runs of 500 had a stall: p95 1.6 –
 1.8 s and max 1.7 – 1.9 s instead of ~0.5 s, which cut the rate to 250 – 295 req/s. Seen
 in 3 of 9 runs above, and in 5 of 6 runs sent 2 s apart; the first run after a pause was
 always clean. What it is not, checked during stalling runs:
@@ -350,6 +350,32 @@ throwaway queue, `scripts/bench-submit.sh`). So it needs bursts of more than 200
 row; the 1.0 – 1.4 s extra wait looks like a TCP retransmission timeout on the
 connections the client opens, but the cause is unconfirmed. Next step (Phase 5): per-hop
 timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run.
+
+*Phase 5 follow-up (2026-12-13): not reproduced; closed.* Closed at `/finish-phase 5`:
+the per-hop timing below stays in place (`TIMING=1`), so a future stalling run can be
+explained from its own data. The Phase 3 numbers above are unaffected; the stalls cost
+throughput only in back-to-back bursts of 500, never correctness. Per-hop timing was added
+(`TIMING=1 scripts/bench-submit.sh`): Nginx logs `$request_time`,
+`$upstream_connect_time` and `$upstream_header_time` for requests flagged
+`X-Debug-Timing: 1`, `load_test.py` writes each request's start and answer time
+(`JUDGE_TIMING_CSV`), `scripts/analyze-timing.py` joins the two on the Idempotency-Key,
+and the host's TCP retransmission and drop counters are diffed per run. Same setup as the
+stalling runs (Nginx + 3 APIs, limiter on, 500 at once, runs 2 s apart, throwaway queue,
+1,500 rows closed with `mark_failed`), now with tracing on:
+
+| Run | req/s | client p50 / p95 / max | Time per request after it gets a slot, ms (p50 / p95 / max) |
+|---|---|---|---|
+| 1 | 661 | 454 / 638 / 660 ms | total 223/351/378 = before Nginx 119/164/174 + in Nginx 30/171/203 (API first byte 18/164/196, connect ≤ 1) + back 52/73/78 |
+| 2 | 734 | 422 / 587 / 611 ms | total 226/279/295 = 114/163/175 + 27/106/131 + 61/82/90 |
+| 3 | 752 | 378 / 568 / 593 ms | total 206/281/298 = 115/156/159 + 23/110/129 + 49/73/81 |
+
+No run stalled (0 requests over 500 ms), and the host counted no SYN retransmissions,
+retransmitted segments, TCP timeouts or listen drops during the runs. So the stall is
+still unexplained, and 0 of 3 runs is too few to call it gone (it was 3 of 9 and 5 of 6
+before). What the clean runs do show: with 200 in flight, about half of each request is
+spent before Nginx even sees it (~115 ms: the CPU-bound Python client opening the
+connection and sending), and Nginx + API take ~25 ms at p50. The client, not the server,
+stays the larger cost. If a stall comes back, `TIMING=1` shows which hop it lands in.
 
 **Cleanup.** These runs first went to the real queue with the workers stopped and left
 28,285 unjudged submissions; they were removed from the queue and closed with
@@ -467,11 +493,146 @@ Postgres from Phases 1–3; both consumer groups reached lag 0 and the leaderboa
 
 ## Phase 5 — Full demo run
 
+`npm run demo` (`scripts/chaos/run-all.sh`) on 2026-12-13: Steps 1–7 of `DEMO.md` under a
+steady 2 submits/s for 330 s, then `verify`. Stack: Nginx, 3 APIs, 4 workers × 2
+sandboxes (8 physical cores), demo timings from `.env.demo` (lease 30 s, container
+timeout 10 s, reconciler every 5 s). Data kept from earlier phases; `verify --since`
+checks only this run. Log: `tmp/rehearsal-2.log` (not committed).
+
 | Metric | Value |
 |---|---|
-| Submissions in the run | |
-| Lost / mismatched scores | |
-| Duplicate runs absorbed | |
-| Worker-crash recovery time (demo lease) | |
-| Redis failover time | |
-| Leaderboard catch-up after Kafka outage | |
+| Whole rehearsal (Parts C + D) | **407 s (6.8 min)**, target ≤ 8 min |
+| Submissions in the run | **663** (660 load + 3 from Step 7), all judged, `verify` **PASS** |
+| Lost / mismatched scores | **0 / 0**; 0 wrong event counts; leaderboard 0 differences in 653 entries |
+| Retried or taken over / duplicate results | 2 (max 2 claims) / **0** |
+| Time to verdict (Postgres `created_at` → `DONE`, through all the chaos) | p50 **3.8 s**, p95 **66.8 s**, p99 74.9 s, max 77.0 s |
+| Step 2: 4 → 1 worker for 40 s | backlog 0 → 55 waiting; back to 4 workers, drained in ~20 s |
+| Step 3: worker SIGKILLed mid-judge (demo lease 30 s) | its submission terminal **38.0 s** after the kill |
+| Step 4: worker frozen past its lease | frozen 74.5 s; **1/1** held submissions taken over (`TAKEN_OVER`); after the unpause the zombie's commit was **refused** (`commit_result` false); 1 event each |
+| Step 5: Redis primary SIGKILLed | Sentinel promoted a replica in **6.3 s**; 1 of 4 workers wedged (below), restarted by its fetch watchdog, judging again 68 s after the kill |
+| Step 6: Kafka stopped 60 s | **64** submissions judged while it was down; consumers **caught up 11.0 s** after Kafka started; slot held 69 kB |
+| Step 7: 20 submits from one user | 3 accepted, 17 rejected, over 3 API replicas |
+| Trace of one submission (Jaeger, checked in 5.2 on the same code) | one trace, 23 spans: api → worker (claim, sandbox, commit) → Debezium hop (reconstructed) → leaderboard + analytics |
+
+**Verdicts are reproducible through the chaos:** the load test sends the same 660
+programs in the same order each run, and all **659/659** programs present in both
+rehearsals 1 and 2 got the same verdict and score in both (over four rehearsals: 655/656,
+see rehearsal 4) (crash, takeover, failover, Kafka outage
+and 4 → 1 → 4 scaling hitting different submissions each time). The verdict mix changes
+over the run only because programs 400–659 are the deliberately inefficient ones (TLE on
+the large tests 6–7, partial credit); Grafana's verdict panel shows that shift.
+
+The load test's own "time to verdict" (p50 165 s) is not used: in rate mode it starts
+polling only after the last submit, so it measures its own polling delay.
+
+Throughput against worker count is the Phase 3 table ("Scaling: 1 → 2 → 4 workers"):
+**211.0 → 282.4 → 291.0 / 300.3 verdicts/min**, flattening because the laptop's CPU is
+the limit. The demo's 2 submits/s (120/min) is below capacity on purpose, so every step's
+recovery is visible on its own.
+
+### Rehearsal 1: what it found (same day, same load)
+
+`verify` passed (662/662, 0 mismatches), but the run took **1,276 s**: Steps 1–7 were done
+at 344 s and the drain took 930 s more. After Step 5's Redis failover only one worker
+kept judging, at ~10 verdicts/min, while up to 170 jobs waited (`judge_active_jobs` summed
+to 1.2 of 8 slots on average). Cause, reproduced outside the stack with 4 bare BullMQ
+workers: when the primary fails over while a worker is idle in `BZPOPMIN`, BullMQ's
+blocking-command watchdog disconnects that connection during ioredis's Sentinel lookup
+of the new primary, and ioredis stays in `reconnecting` for good (BullMQ 6.3.1, ioredis
+6.0.0). 80 jobs added afterwards sat in `waiting` for a minute with all 4 blocking
+connections `reconnecting`; the same failover with busy workers recovered every time.
+
+Fix: a **fetch watchdog** in each worker (`src/worker/fetchWatchdog.ts`): free slot + jobs
+waiting + no job started for `FETCH_STALL_SECONDS` (30 s) → close and exit; Docker
+restarts it. In rehearsal 2 it tripped once (worker-4: 26 waiting, 0 active, idle 41 s),
+and every other number above is from that run. The forced exit then waited 25 s for a
+`close()` that couldn't finish; with no job running it now waits 5 s (not yet measured
+in a full run).
+
+Rehearsal 1 also showed two script faults, both fixed: Step 4 paused the worker for 40 s,
+shorter than BullMQ's stall detection (job lock 30 s + stall check every 30 s), so no
+takeover happened; it now stays paused until the takeover. And `LOG_LEVEL=warn`, set by
+the chaos scripts for host tools, leaked into workers recreated by `docker compose up
+--scale`, hiding the zombie's info-level "duplicate run" line; compose now reads
+`SERVICE_LOG_LEVEL`.
+
+### Rehearsal 3 (same day, 16:53): verify passed with a dead leaderboard consumer
+
+661 submissions, `verify` PASS, but **931 s**. Steps 1–5 behaved: Step 3 recovered in
+51.9 s (30 s lease + up to 30 s until BullMQ's stall check; 38 s in rehearsal 2), Step 4
+took over 1/1 and refused the zombie's commit, and the Redis failover (6.4 s) wedged
+**two** workers; their fetch watchdogs restarted both (now exiting after 5 s instead of
+25 s) and every worker was claiming jobs again **52.1 s** after the kill.
+
+The overrun was Step 6. About 30 s after the Redis kill, before Kafka was stopped, the
+leaderboard consumer's Redis client died for good: every batch failed with `Connection is
+closed`, kafkajs restarted the consumer every ~20 s against the same dead client (2,022
+batch errors), and its healthcheck stayed green. Step 6 then waited 575 s for a lag that
+never moved (its loop counted 300 iterations of a ~1.5 s command; now 60 s by the clock).
+**`verify` still passed**: the 201 events it missed were the deliberately slow programs,
+whose scores beat nobody's best, so the board's values were right.
+
+Cause: ioredis's failover detector closes the connector on `+switch-master`; if that
+lands during the client's own Sentinel lookup (the old primary just died), the lookup
+returns into a closed connector, fails with "Connection is closed", and ioredis sets
+`end` without retrying. It didn't reproduce in 24 client-failovers in isolation (6
+command clients × 4 failovers, detector on and off); the worker wedge, by contrast,
+happened with the detector on and off (4/4 and 3–4/4 workers), so it is a separate
+BullMQ problem. The same `end` state reproduces deterministically by closing a client's
+connector while it connects (`tests/integration/redisLost.test.ts`).
+
+Fixes:
+- `createRedis` exits the process when a client ends without our code closing it
+  (ioredis otherwise retries forever, so `end` only follows our `quit()`/`disconnect()`);
+  Docker restarts the service.
+- `verify` check 5: every consumer group has committed every event (lag 0). Run against
+  this rehearsal's data with the dead consumer it reports `✘ … lag leaderboard=201`;
+  after the leaderboard was recreated it caught up and all five checks passed.
+- Step 4 counts takeovers from Postgres (`attempts > 1`); `increase()` over its window
+  had picked up Step 3's takeover and printed "+2.51" for one job.
+
+### Rehearsal 4 (same day, 17:59): the final code, clean
+
+`npm run demo`, same setup. **385 s (6.4 min)**, 661 submissions, all **five** `verify`
+checks pass (0 lost, 0 mismatches, 0 wrong event counts, leaderboard 0 differences in 665
+entries, consumer lag 0/0), 0 duplicate results.
+
+| Step | Measured |
+|---|---|
+| Time to verdict (Postgres `created_at` → `DONE`) | p50 **4.2 s**, p95 **47.4 s**, max 63.2 s |
+| 2: 4 → 1 → 4 workers | backlog 0 → 54 with 1 worker; drained ~30 s after scaling back |
+| 3: worker SIGKILLed | terminal **48.2 s** after the kill (38.0 / 51.9 / 48.2 s in rehearsals 2–4) |
+| 4: worker frozen | 64.2 s frozen; 1/1 taken over; zombie commit refused |
+| 5: Redis primary killed | promoted in **6.7 s**; 1 worker wedged, restarted by its watchdog; all claiming again **48.5 s** after the kill. No service hit the Redis-client-ended exit this time (that path is covered by `tests/integration/redisLost.test.ts`, not yet by a full run) |
+| 6: Kafka stopped 60 s | **82** judged while down; consumers caught up **16.3 s** after Kafka started |
+| 7: 20 submits from one user | 3 accepted, 17 rejected over 3 replicas |
+
+**Verdicts across all four rehearsals:** of the 656 programs judged in every run, **655**
+got the same verdict and score each time. Program 19 got TLE on test 7 (1.5 s CPU limit,
+score 5.3) in rehearsals 1–2 and ACCEPTED (15.59) in 3–4, each judged in under 6 s: a
+solution right at the limit, where the core it lands on decides (Phase 1, "CPU time and
+hardware"). Rehearsal 2's "659/659" compared only two runs.
+
+### Against earlier phases (`/finish-phase 5`, 2026-12-13)
+
+Phase 5 added instrumentation and demo tooling, not a new judging path, and its exit runs
+are the demo (a constant 2 submits/s with chaos), which isn't comparable with the
+500-at-once bursts of Phases 0–3. Judging throughput was **not re-measured** with the
+metrics and tracing on (decided at `/finish-phase 5`: no new runs).
+
+| | Phase 0 baseline | Phase 3 (last throughput run) | Phase 5 |
+|---|---|---|---|
+| Judging throughput, 500 at once | 232.2 verdicts/min (1 worker × 10) | 211.0 (1 × 10); 291.0 / 300.3 (4 × 10) | not re-measured |
+| Time to verdict | p50 / p95 67.9 / 116.6 s (500-burst backlog) | 53.3 / 95.6 s (4 × 10) | demo at 2/s through all chaos: p50 / p95 **4.2 / 47.4 s** (rehearsal 4) |
+| Submit path, Nginx + 3 APIs, limiter on | 125.5 req/s (client-bound, single API) | 556 – 745 req/s (200 at once) | **661 / 734 / 752 req/s** (500 at once, tracing on; burst-stall bench) |
+| Errors / lost / mismatched | 0 / 0 / 0 | 0 / 0 / 0 | **0 / 0 / 0**, 0 duplicate results, consumer lag 0 |
+
+The submit path with OpenTelemetry and Prometheus on every request is in the same range
+as Phase 3's without them (different burst sizes, so not a precise overhead figure).
+
+Exit-criteria check at `/finish-phase 5`: no code changed after rehearsal 4 (`git diff
+ef1dd0c HEAD` touches only docs); `verify --since` its start re-run: all five checks
+PASS (661 rehearsal rows + 10 created later by the test suite); Jaeger held 300 of its
+submit traces, **281** crossing api → worker → Debezium hop → leaderboard + analytics
+(the rest were in flight across the worker kill, the Redis failover or the Kafka stop);
+`npm test` 180/180, typecheck clean.

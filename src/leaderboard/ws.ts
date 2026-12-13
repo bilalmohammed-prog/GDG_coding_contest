@@ -5,6 +5,7 @@
 //   WS  /leaderboard/ws?problem=…    snapshot on connect, then a fresh snapshot after
 //                                    each change (at most one per push interval)
 //   GET /healthz
+//   GET /metrics                     Prometheus (service port only; Nginx doesn't route it)
 //
 // Changes arrive over Redis pub/sub, not from this process's consumer: with several
 // replicas each consumer owns only some partitions, so every server must hear about
@@ -16,10 +17,14 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type { Config } from '../shared/config.js';
+import { metricsText } from '../shared/metrics.js';
 import { createRedis } from '../shared/redis.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 import { topN } from './store.js';
 import type { UpdateMessage } from './consumer.js';
+import { getLogger } from '../shared/logger.js';
+
+const log = getLogger('leaderboard');
 
 const PROBLEMS = Object.keys(PROBLEM_REGISTRY);
 
@@ -46,6 +51,10 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
     void (async () => {
       try {
         if (url.pathname === '/healthz') return send(200, 'application/json', '{"ok":true}');
+        if (url.pathname === '/metrics') {
+          const { contentType, body } = await metricsText();
+          return send(200, contentType, body);
+        }
         if (url.pathname === '/leaderboard' || url.pathname === '/leaderboard/') {
           return send(200, 'text/html; charset=utf-8', await readFile(page, 'utf8'));
         }
@@ -81,7 +90,7 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
     pending.add(problemId);
     setTimeout(() => {
       pending.delete(problemId);
-      push(problemId).catch((err: Error) => console.error(`[leaderboard] push ${problemId}: ${err.message}`));
+      push(problemId).catch((err: Error) => log.error(`push ${problemId}: ${err.message}`));
     }, wait);
   };
 
@@ -100,7 +109,7 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
       ws.on('close', () => set.delete(ws));
       snapshot(problemId)
         .then((s) => ws.send(JSON.stringify(s)))
-        .catch((err: Error) => console.error(`[leaderboard] snapshot ${problemId}: ${err.message}`));
+        .catch((err: Error) => log.error(`snapshot ${problemId}: ${err.message}`));
     });
   });
 

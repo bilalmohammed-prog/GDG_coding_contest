@@ -1,0 +1,27 @@
+# Prometheus JMX exporter rules for Kafka Connect + Debezium (ARCHITECTURE.md §3.11).
+# Only the MBeans the dashboard and alerts use, to keep scrapes small.
+lowercaseOutputName: true
+includeObjectNames:
+  - "debezium.postgres:*"
+  - "kafka.connect:type=connect-worker-metrics"
+  - "kafka.connect:type=source-task-metrics,*"
+rules:
+  # debezium.postgres:type=connector-metrics,context=streaming,server=judge[,task=0]
+  # -> debezium_streaming_millisecondsbehindsource{server="judge"} etc.
+  # Non-numeric attributes are skipped by the exporter.
+  - pattern: 'debezium.postgres<type=connector-metrics, context=([^,>]+), server=([^,>]+)(?:, task=([^,>]+))?><>([A-Za-z]+)'
+    name: debezium_$1_$4
+    labels:
+      server: "$2"
+    type: GAUGE
+  # Worker: connector / task counts, rebalances.
+  - pattern: 'kafka.connect<type=connect-worker-metrics><>([a-z-]+)'
+    name: kafka_connect_worker_$1
+    type: GAUGE
+  # Per source task: records polled / written, poll batch time.
+  - pattern: 'kafka.connect<type=source-task-metrics, connector=([^,>]+), task=([^,>]+)><>([a-z-]+)'
+    name: kafka_connect_source_task_$3
+    labels:
+      connector: "$1"
+      task: "$2"
+    type: GAUGE

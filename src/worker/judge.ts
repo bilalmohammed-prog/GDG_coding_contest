@@ -6,10 +6,12 @@ import path from 'node:path';
 import util from 'node:util';
 import type { ProblemModule } from '../problems/types.js';
 import { config } from '../shared/config.js';
+import { getLogger } from '../shared/logger.js';
 import { buildDriverScript } from './driver.py.js';
 import { InfraError } from './errors.js';
 
 const execFilePromise = util.promisify(execFile);
+const log = getLogger('judge');
 
 export const POINTS_PER_TEST = 1;
 export const ALL_PASSED_BONUS = 10;
@@ -264,7 +266,7 @@ export async function judgeSubmission(
     return { output: '', ...scoreDriverResults(sub.problem, driverResults, config.testCpuLimitMs) };
   } finally {
     await fs.rm(jobDir, { recursive: true, force: true }).catch((err: Error) => {
-      console.error(`[judge] could not remove ${jobDir}: ${err.message}`);
+      log.error({ jobDir, err: err.message }, 'could not remove job directory');
     });
   }
 }

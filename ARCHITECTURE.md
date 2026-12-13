@@ -8,7 +8,7 @@ problem; the "Why" and "Alternatives considered" sections record those decisions
 [§4](#4-failure-cases-and-how-the-design-handles-them) lists every failure case the design
 handles.
 
-> **Status:** design / roadmap. The current implementation is described in `Readme`.
+> **Status:** built through Phase 5. `README.md` gives the overview, the demo numbers and how to run it.
 > Phases are tracked in [§9 Roadmap](#9-roadmap).
 
 ---
@@ -267,31 +267,33 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 1. **Claim with a lease before judging.** The lease makes sure only one worker judges a submission at a time, and lets another worker take over if the holder dies:
 
    ```sql
-   create function claim_submission(p_id uuid, p_worker text, p_lease_seconds int)
+   create or replace function claim_submission(p_id uuid, p_worker text, p_lease_seconds int)
    returns text language plpgsql as $$
-   declare v_status text;
+   declare v_status text; v_lease timestamptz;
    begin
-     update submission_log
-        set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
-            lease_until = now() + make_interval(secs => p_lease_seconds), updated_at = now()
-      where id = p_id
-        and (status in ('PENDING', 'FAILED')
-             or (status = 'RUNNING' and lease_until < now()))
-     returning status into v_status;
-     if found then return 'CLAIMED'; end if;
+     select status, lease_until into v_status, v_lease
+       from submission_log where id = p_id for update;
+     if not found then return 'MISSING'; end if;
 
-     select status into v_status from submission_log where id = p_id;
-     return coalesce(v_status, 'MISSING');  -- 'DONE' → skip, 'RUNNING' → lease held
+     if v_status in ('PENDING', 'FAILED') or (v_status = 'RUNNING' and v_lease < now()) then
+       update submission_log
+          set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
+              lease_until = now() + make_interval(secs => p_lease_seconds), updated_at = now()
+        where id = p_id;
+       return case when v_status = 'RUNNING' then 'TAKEN_OVER' else 'CLAIMED' end;
+     end if;
+     return v_status;  -- 'DONE' → skip, 'RUNNING' → lease held
    end $$;
    ```
 
    - `CLAIMED` → judge it.
+   - `TAKEN_OVER` → judge it, like `CLAIMED`; the previous holder's lease had expired (it died, froze or was cut off). Reported separately so takeovers can be counted (`lease_takeovers_total`, migration `0007`).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → `LeaseHeld`: the worker moves the job to BullMQ's delayed set until `lease_until` + 1 s. By then the holder has either finished (`DONE`) or its lease has expired (claimable). This uses no retry attempt: plain exponential backoff (5 + 10 + 20 + 40 = 75 s) would end before a 90 s lease and spend attempts meant for infrastructure errors, marking a healthy submission `FAILED`. Clock skew between a worker and Postgres only shifts when the retry happens; the claim itself decides with Postgres `now()`.
 
    **Lease holder:** `worker_id` is `hostname:pid:<random>`, chosen at start-up. The hostname and pid tell apart processes on different machines and on one machine; the random part tells apart a restarted container from the one that died, since it keeps both its hostname and (in a container) its pid. Without it, the restarted worker could release a lease it never took.
 
-   **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 20 s). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
+   **Lease length:** `LEASE_SECONDS` (default 90 s), passed in by the worker so it lives in config rather than in SQL (the demo uses 30 s: `.env.demo`). It must be longer than the worst-case judge time (30 s container limit + container start + DB writes). Judging is hard-bounded by the container timeout, so the lease never needs renewing. The worker refuses to start unless `LEASE_SECONDS` exceeds `CONTAINER_TIMEOUT_SECONDS` plus a start-up margin. The lease uses Postgres's `now()`, a single clock, so clock skew between worker machines doesn't matter.
 
 2. **Commit the result, the best score and the event in one transaction.**
 
@@ -505,8 +507,12 @@ Step 1 alone could lose an event the consumer applied to the old key between sna
 |---|---|
 | **Prometheus** (`prom-client`, `/metrics` on every service) | Queue depth, queue-wait time, execution time, verdict counts, retries, DLQ size, rate-limit rejections, containers per node, **Debezium lag** (`MilliSecondsBehindSource`), **replication-slot WAL size**, **oldest PENDING age**, reconciler re-queues, lease takeovers, duplicate commits (`commit_result` returned false) |
 | **Grafana** | Dashboards and alerts: queue growing, DLQ above 0, Debezium lag above 30 s, slot WAL above a size limit, oldest PENDING above 5 min, p95 above target |
-| **OpenTelemetry → Jaeger** | One trace per submission across API → Redis → worker → Postgres → Debezium → Kafka → leaderboard, with trace context carried in job data, the outbox payload and Kafka headers |
-| **pino** (structured JSON logs) | Every log line includes `submissionId`, `workerId`, `nodeId`, `attempt` |
+| **OpenTelemetry → Jaeger** | One trace per submission across API → Redis → worker → Postgres → Debezium → Kafka → leaderboard, with trace context carried in job data, the outbox row and Kafka headers |
+| **pino** (structured JSON logs) | Every log line includes `service` and `nodeId`; job lines add `submissionId`, `workerId`, `attempt`; lines inside a span add `traceId` / `spanId` |
+
+**How the trace context travels (as built, Phase 5).** The API stores the submit request's W3C `traceparent` on the `submission_log` row (migration `0008`) and in the BullMQ job data. The worker continues the trace from the job, or from the row when the job carries none (one re-added by the reconciler, or lost in a Redis failover). `commit_result` copies the row's `traceparent` into `event_outbox`, still inside its one transaction and with its signature unchanged, and Debezium's outbox router puts it in the Kafka header `traceparent` (`table.fields.additional.placement`). Debezium itself emits no spans: Debezium's tracing would need OpenTelemetry inside Kafka Connect. Instead the leaderboard consumer adds an `outbox → kafka (debezium)` span from two real timestamps, the commit's `now()` (`judgedAt`) and the broker's append time (`LogAppendTime`), marked `span.reconstructed = true`. So the commit-to-Kafka lag shows where it happens. Automatic spans cover HTTP, Express, `pg` and ioredis, but only inside a submission's trace (`requireParentSpan`), so BullMQ's polling and the reconciler's queries don't flood Jaeger.
+
+**Metrics in Prometheus.** Every app service serves `/metrics` (`prom-client`). Prometheus finds replicas through Docker service discovery and labels each series with its container (`replica`). Kafka Connect exposes Debezium's `MilliSecondsBehindSource` through the JMX exporter agent, and `postgres_exporter` exposes the replication slot's position. Postgres and BullMQ state that no single worker sees (oldest `PENDING` age, queue depth, DLQ size) comes from the reconciler at scrape time. `claim_submission` returns `TAKEN_OVER` for a takeover (migration `0007`), so `lease_takeovers_total` counts real takeovers, not guesses.
 
 ---
 
@@ -532,7 +538,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 
 | Failure | What happens | How the design handles it | Result |
 |---|---|---|---|
-| Redis primary crashes | Sentinel promotes a replica in seconds | ioredis reconnects through Sentinel; jobs lost to async replication are re-enqueued by the reconciler | Brief pause, nothing lost |
+| Redis primary crashes | Sentinel promotes a replica in seconds | ioredis reconnects through Sentinel; jobs lost to async replication are re-enqueued by the reconciler. A worker idle in `BZPOPMIN` at the moment of the failover can keep a dead blocking connection (BullMQ's watchdog disconnects it mid-Sentinel-lookup and ioredis never retries); its **fetch watchdog** sees jobs waiting while it takes none for `FETCH_STALL_SECONDS` (30 s) and restarts the worker (`src/worker/fetchWatchdog.ts`, found in the Phase 5 rehearsal). Rarer: `+switch-master` closes an ioredis client's connector during its Sentinel lookup and the client ends for good (`Connection is closed`); any service whose Redis client ends without our code closing it **exits and is restarted** (`createRedis` in `src/shared/redis.ts`) | Brief pause, nothing lost |
 | Redis restarts | Jobs reloaded from the AOF (up to ~1 s lost) | Reconciler re-enqueues anything lost | Nothing lost |
 | Redis memory full | `noeviction` rejects new writes; nothing is silently dropped | Enqueue fails like "Redis down" (row saved, reconciler retries); backpressure rejects new submits before this point | Delay, not loss |
 | Backlog spike (thousands queued) | Queue-wait time grows | Global backpressure returns `429`/`503` above a threshold; autoscaler adds workers; the reconciler skips jobs that are already waiting, so it doesn't add duplicates | Bounded latency, explicit rejections |
@@ -598,6 +604,7 @@ Each table follows a submission through one stage. "Result" is what the contesta
 - **The leaderboard lags behind the database** by Debezium + Kafka + consumer latency, normally under a second (measured p95 847 ms commit-to-leaderboard, almost all of it Debezium). The status endpoint reads Postgres and is always current.
 - **While the rate-limiter's Redis is down**, per-user and per-IP limits aren't enforced (fail-open). The global limit still protects the workers: it trusts the last known queue depth for 10 s, then rejects new submits with `503`. Since the buckets share the queue's Sentinel Redis, a long Redis outage means `503`s rather than `202`s accepted for the reconciler.
 - **Backpressure overshoots by up to a second of traffic.** Each API replica caches the waiting count for 1 s, so the backlog can pass `QUEUE_MAX_WAITING` briefly (112–115 for a threshold of 100 at 20 submits/s).
+- **Clients wedged by a Redis failover are restarted, not repaired.** Two ioredis/BullMQ reconnect races (§4) are handled by restarting the process. The fetch watchdog can only see the symptom (free slots, waiting jobs, no fetches), so an idle wedged worker stays wedged until jobs wait for 30 s; a client that ended exits at once, dropping that process's in-flight requests. Fixing the reconnect inside BullMQ/ioredis would be the real fix.
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
 - **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). The same happens on one machine that runs more sandbox CPU than it has physical cores: with 4 workers × 10 sandboxes × 0.5 CPU on the 12-thread laptop, 10 of 500 submissions crossed the 1.5 s limit that they passed at 1–2 workers (`docs/benchmarks.md`, Phase 3). Workers now refuse to start beyond one sandbox per physical core (§3.6 rule 4), so this needs `ALLOW_CPU_OVERSUBSCRIPTION=1`. Mixed core types (the laptop's performance and efficiency cores) remain: the check counts cores, not their speed. Scores (opcode counts) are unaffected.
 - **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
@@ -714,7 +721,7 @@ To get a link for the resume, run the **same `docker-compose.yml`** on one small
 
 > The step-by-step live demo of these tests (on one laptop) is in [`DEMO.md`](DEMO.md).
 
-- **Load test (k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
+- **Load test (`load_test.py`; `--rate` covers constant arrival, so no k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
 - **Chaos tests**, one per failure in §4, run during a load test:
   - kill the Redis primary
   - kill a worker mid-judge
@@ -729,6 +736,7 @@ To get a link for the resume, run the **same `docker-compose.yml`** on one small
   - every best score equals the maximum computed offline from all verdicts
   - every `DONE` row has exactly one `event_outbox` row
   - the Redis leaderboard matches the `submissions` table
+  - every consumer group has committed every event on the topic (lag 0). Matching values alone can hide a dead leaderboard consumer when the unapplied events don't beat anyone's best (Phase 5 demo)
 - **Overhead measurements:** submit insert cost, rate limiter cost per request, commit transaction cost, commit-to-Kafka lag (Debezium).
 
 ---

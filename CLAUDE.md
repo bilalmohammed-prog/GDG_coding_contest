@@ -15,7 +15,7 @@ a measured number.
 | `docs/benchmarks.md` | Measured numbers per phase. |
 | `docs/architecture.mmd` / `.png` | Diagram source and render. |
 
-`Readme` describes the **current** (pre-rewrite) system.
+`README.md` is the project overview (demo numbers, how to run it); the original hosted system is in `docs/history.md`.
 
 ## How to work on a phase
 
@@ -68,4 +68,5 @@ python load_test.py                                  # load test
 - **Docker socket paths.** Workers start sandboxes through the host's Docker socket, so `-v` paths are resolved on the **host**. The job directory must be mounted at the same absolute path on host and container (`JOB_DIR`, e.g. `/tmp/judge-jobs`).
 - **Advisory locks need a dedicated connection.** The reconciler holds its lock on its own `pg.Client`, not a pooled connection.
 - **BullMQ `jobId` dedup.** Re-adding a job whose id still exists (even `completed`/`failed`) is silently ignored. Remove the old job first.
+- **After a Redis failover, host port 6380 may be a replica** (only `redis-primary` is published): host tests fail with `READONLY`. Fail back with `sentinel failover judge-primary` (see `LOCAL_SETUP.md`), then restart the workers.
 - **Demo timings** live in `.env.demo` (short lease and timeouts). Never use them as production defaults.

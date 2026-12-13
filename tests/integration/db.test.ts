@@ -70,7 +70,8 @@ describe('claim_submission', () => {
     expect(await claim(id, 'w1', 1)).toBe('CLAIMED');
     expect(await claim(id, 'w2')).toBe('RUNNING');
     await new Promise((r) => setTimeout(r, 1_200));
-    expect(await claim(id, 'w2')).toBe('CLAIMED');
+    // A takeover is reported as such (lease_takeovers_total, migration 0007).
+    expect(await claim(id, 'w2')).toBe('TAKEN_OVER');
     expect(await row(id)).toMatchObject({ status: 'RUNNING', attempts: 2, worker_id: 'w2' });
   });
 
@@ -128,6 +129,28 @@ describe('commit_result', () => {
     const maxScore = Math.max(...results.map((r) => r.score));
     const minInstrAtMax = Math.min(...results.filter((r) => r.score === maxScore).map((r) => r.instr));
     expect(await best(user)).toEqual({ score: maxScore, instruction_count: minInstrAtMax });
+  });
+});
+
+describe('trace context (migration 0008)', () => {
+  it("commit_result copies the row's traceparent into the outbox event", async () => {
+    const tp = `00-${randomUUID().replace(/-/g, '')}-b7ad6b7169203331-01`;
+    const id = await insertSubmission(newUser());
+    await db.query('UPDATE submission_log SET traceparent = $2 WHERE id = $1', [id, tp]);
+    await claim(id, 'w1');
+    expect(await commit(id, 'ACCEPTED', 15, 100)).toBe(true);
+    const { rows } = await db.query<{ traceparent: string | null }>(
+      `SELECT traceparent FROM event_outbox WHERE payload->>'submissionId' = $1`, [id]);
+    expect(rows).toEqual([{ traceparent: tp }]);
+  });
+
+  it('writes NULL when the submission has no trace (tracing off)', async () => {
+    const id = await insertSubmission(newUser());
+    await claim(id, 'w1');
+    await commit(id, 'WRONG_ANSWER', 0, 50);
+    const { rows } = await db.query<{ traceparent: string | null }>(
+      `SELECT traceparent FROM event_outbox WHERE payload->>'submissionId' = $1`, [id]);
+    expect(rows).toEqual([{ traceparent: null }]);
   });
 });
 

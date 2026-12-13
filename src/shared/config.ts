@@ -117,6 +117,10 @@ export function loadConfig(env: Env = process.env) {
     // Claim lease. Must exceed the worst-case judge time (container timeout +
     // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
     leaseSeconds: int(env, 'LEASE_SECONDS', 90),
+    // Fetch watchdog (src/worker/fetchWatchdog.ts): a worker with a free slot that has
+    // started no job for this long while jobs wait in the queue restarts itself.
+    // 0 disables it.
+    fetchStallSeconds: int(env, 'FETCH_STALL_SECONDS', 30),
     // Per-test-case CPU time limit, enforced inside the sandbox (driver.py.ts).
     // 1500 ms of CPU = the old 3 s wall-clock limit at --cpus=0.5 on an idle machine
     // (measured: 3.0 s wall gives 1.51 s CPU), minus the dependence on load.
@@ -175,6 +179,18 @@ export function loadConfig(env: Env = process.env) {
     leaderboardChannel: str(env, 'LEADERBOARD_CHANNEL', 'leaderboard-updates'),
     // At most one snapshot per problem per this many ms to each browser.
     leaderboardPushIntervalMs: int(env, 'LEADERBOARD_PUSH_INTERVAL_MS', 250),
+
+    // Observability (ARCHITECTURE.md §3.11). GET /metrics port of services without an
+    // HTTP server of their own (worker, reconciler, analytics). The API and the
+    // leaderboard serve /metrics on PORT / LEADERBOARD_PORT.
+    metricsPort: int(env, 'METRICS_PORT', 9100),
+    // Service name on logs and traces (compose sets one per service).
+    serviceName: str(env, 'OTEL_SERVICE_NAME', 'judge'),
+    // OTLP/HTTP endpoint of the trace collector (Jaeger), e.g. http://jaeger:4318.
+    // Empty: tracing is off (host-side dev and tests); spans are no-ops.
+    otelEndpoint: str(env, 'OTEL_EXPORTER_OTLP_ENDPOINT', ''),
+    // pino level: trace, debug, info, warn, error, fatal, silent.
+    logLevel: str(env, 'LOG_LEVEL', 'info'),
 
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),

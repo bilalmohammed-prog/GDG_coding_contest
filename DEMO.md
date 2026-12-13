@@ -28,32 +28,35 @@ what has to exist before the demo can run; Parts B–E are the demo itself.
 
 ### A.2 Instrumentation to add (small, but it's what makes distribution *visible*)
 
-- [ ] **API:** add a response header `X-Served-By: <hostname>` to every response.
-- [ ] **Worker:** store `worker_id` (container hostname) on the row when claiming, and return `judgedBy` from `GET /api/submission/:id`.
-- [ ] **Load test:** print a per-replica summary at the end (`api-1: 412, api-2: 398, …` and `worker-1: 260, …`).
-- [ ] **Metrics with a `instance` label:** `judge_jobs_completed_total{worker=…}`, `api_requests_total{api=…}`, `queue_waiting`, `judge_duration_seconds`, `commit_duplicates_total`, `lease_takeovers_total`, `reconciler_requeues_total`.
-- [ ] **Grafana dashboard** "Judge — Distributed Demo", with these panels:
+- [x] **API:** add a response header `X-Served-By: <hostname>` to every response.
+- [x] **Worker:** store `worker_id` (container hostname) on the row when claiming, and return `judgedBy` from `GET /api/submission/:id`.
+- [x] **Load test:** print a per-replica summary at the end (`api-1: 412, api-2: 398, …` and `worker-1: 260, …`).
+- [x] **Metrics with a per-replica label** (`replica`, the container name, added by Prometheus): `judge_jobs_completed_total`, `api_requests_total`, `queue_jobs{state="waiting"}`, `judge_duration_seconds`, `time_to_verdict_seconds`, `commit_duplicates_total`, `lease_takeovers_total`, `reconciler_requeues_total`.
+- [x] **Grafana dashboard** "Judge — Distributed Demo" (`infra/grafana/dashboards/judge.json`), with these panels:
   - jobs/sec per worker (stacked)
   - requests/sec per API replica
   - queue depth
   - p50/p95 time to verdict
   - lease takeovers, duplicate commits, reconciler re-queues
   - Debezium lag
-- [ ] **Leaderboard page:** a minimal HTML page that connects over WebSocket and renders the sorted set live.
+- [x] **Leaderboard page:** a minimal HTML page that connects over WebSocket and renders the sorted set live.
 
 ### A.3 Demo-mode configuration
 
 The production timings (90 s lease, 30 s container limit) make recovery too slow to watch
-live. Make them environment variables and use shorter values for the demo:
+live. They are environment variables; the demo values are in `.env.demo`. Use them for
+every compose command in the demo shell: `export COMPOSE_ENV_FILES=.env.demo` (or
+`.env,.env.demo` if you have your own `.env`).
 
 | Setting | Production | Demo |
 |---|---|---|
 | `CONTAINER_TIMEOUT_SECONDS` | 30 | 10 |
-| `LEASE_SECONDS` | 90 | 20 |
+| `LEASE_SECONDS` | 90 | 30 (first planned as 20, but the worker refuses to start unless the lease exceeds the container timeout + a 15 s start-up margin, so at least 26) |
 | `RECONCILER_INTERVAL_SECONDS` | 30 | 5 |
 | `RECONCILER_GRACE_SECONDS` (after lease expiry) | 30 | 5 |
 | `RECONCILER_PENDING_AGE_SECONDS` | 120 | 10 |
-| `WORKER_CONCURRENCY` | 10 | 2 |
+| `WORKER_CONCURRENCY` | 4 | 2 (4 workers x 2 = 8 physical cores) |
+| `RATE_LIMIT_IP_PER_MIN` / `_BURST` | 30 / 30 | 100000 (the load comes from one IP; the per-user limit stays for Step 7) |
 
 The invariant still holds: **lease > container timeout + start-up**, so slow jobs are never re-queued.
 
@@ -87,14 +90,15 @@ Set `name: judge` in `docker-compose.yml` so container names are predictable (`j
 ## Part B — Pre-flight (10 minutes before presenting)
 
 ```bash
+export COMPOSE_ENV_FILES=.env.demo                 # demo timings (§A.3), in every demo shell
 docker compose up -d --scale api=3 --scale worker=4
 docker compose ps                                  # everything "running"/"healthy"
 curl -s localhost:8080/healthz                     # through Nginx
 curl -s localhost:8083/connectors/judge-outbox/status | jq .connector.state   # "RUNNING"
 ```
 
-- [ ] Reset data: truncate `submission_log`, `submissions`, `event_outbox`; then `npm run leaderboard:rebuild` (deletes every `leaderboard:*` set with nothing behind it) and delete the `analytics:*` keys in Redis.
-- [ ] Open the browser tabs: Grafana dashboard, Jaeger, leaderboard page.
+- [ ] Reset data: `npm run reset -- --yes` (truncates `submission_log`, `submissions`, `event_outbox`; clears the queue and the `leaderboard:*`, `analytics:*`, `rl:*` keys). Or keep the data: `run-all.sh` and `verify --since` only look at the run's window.
+- [ ] Open the browser tabs: Grafana (http://localhost:3002, the dashboard is the home page), Jaeger (http://localhost:16686), leaderboard page (http://localhost:8080/leaderboard).
 - [ ] Open the terminals: (1) load test, (2) chaos commands, (3) `docker compose logs -f sentinel-1 reconciler`.
 - [ ] Do one dry submission and check it reaches the leaderboard.
 
@@ -102,23 +106,35 @@ curl -s localhost:8083/connectors/judge-outbox/status | jq .connector.state   # 
 
 ## Part C — Demo runbook (about 6–8 minutes)
 
-Start a steady background load and keep it running through every step:
+**The whole runbook as one command:** `npm run demo` (`scripts/chaos/run-all.sh`) runs the
+load and Steps 1–7 in order, then Part D, and prints each step's measured number at the
+end. The commands below are the same scripts, one at a time. Each script looks up its
+target container (the Redis primary moves after every failover), so no container
+names are hard-coded.
+
+Start a steady background load and keep it running through every step. 2 submits/s is
+about half of what 4 workers x 2 sandboxes judge on this laptop: the queue grows with 1
+worker and drains with 4.
 
 ```bash
-python load_test.py --rate 20 --duration 600      # or: k6 run --vus 20 load.js
+python load_test.py --rate 2 --duration 330 --quiet
 ```
 
 ### Step 1 — Work is spread across replicas (1 min)
 
-**Show:** the load test's live output, with `X-Served-By` and `judgedBy` cycling through different replicas. In Grafana, the stacked "jobs/sec per worker" panel has 4 bands and "requests per API" has 3.
+```bash
+scripts/chaos/show-spread.sh 30    # submits per API replica, verdicts per worker, judgedBy spread
+```
+
+**Show:** that output (the load test also prints the `X-Served-By` / `judgedBy` spread at the end). In Grafana, the stacked "Jobs/sec per worker" panel has 4 bands and "Requests/sec per API replica" has 3.
 
 **Say:** "Nginx spreads requests over 3 stateless API servers. All 4 workers pull from one shared Redis queue, and BullMQ makes sure each job is handed to one worker at a time."
 
 ### Step 2 — Horizontal scaling (1.5 min)
 
 ```bash
-docker compose up -d --scale worker=1    # watch throughput settle
-docker compose up -d --scale worker=4    # throughput rises
+scripts/chaos/scale-workers.sh 1 40    # watch the queue grow
+scripts/chaos/scale-workers.sh 4 40    # it drains
 ```
 
 **Show:** throughput and queue depth in Grafana. With 1 worker the queue grows; with 4 it drains.
@@ -128,43 +144,39 @@ docker compose up -d --scale worker=4    # throughput rises
 ### Step 3 — A worker crashes mid-judge (1 min)
 
 ```bash
-docker kill judge-worker-2
+scripts/chaos/kill-worker.sh 2 5    # SIGKILL worker #2 mid-judge, restart it after 5 s
 ```
 
-**Show:** that worker's band in Grafana drops to zero. About 20 s later (the demo lease), "lease takeovers" ticks up, and the jobs it held finish on other workers.
+**Show:** that worker's band in Grafana drops to zero. About 30 s later (the demo lease), "Lease takeovers" ticks up, and the jobs it held finish on other workers. The script prints the recovery time.
 
 **Say:** "The dead worker's jobs were claimed with a lease in Postgres. When the lease expired, another worker took over. Nothing was lost, and the restart is safe because the result commit is idempotent."
 
-```bash
-docker compose up -d --scale worker=4    # bring it back
-```
+(The script has already started it again.)
 
 ### Step 4 — Zombie worker: duplicate runs are harmless (1.5 min)
 
 ```bash
-docker pause judge-worker-3        # freeze it mid-job
-sleep 30                           # longer than the 20 s demo lease
-docker unpause judge-worker-3      # it wakes up and tries to commit stale work
+scripts/chaos/pause-worker.sh 3    # freeze worker #3 mid-job for lease + 10 s (40 s), then unpause
 ```
 
-**Show:** "duplicate commits" ticks up while "duplicate results" stays at 0. In the worker's log: `commit_result returned false — already DONE`.
+**Show:** "Duplicate commits absorbed" ticks up while every held submission still has exactly one event (the script checks it). In the worker's log: `duplicate run: commit_result returned false (already DONE), result discarded`.
 
 **Say:** "This is the classic zombie: a node that's paused, partitioned or in a long garbage-collection pause, and wakes up thinking it still owns the job. Another worker already finished it. The commit is conditional (`WHERE status <> 'DONE'`), so the late commit changes nothing and emits no second event."
 
 ### Step 5 — Redis primary fails over (1 min)
 
 ```bash
-docker kill judge-redis-primary
+scripts/chaos/kill-redis-primary.sh 10    # asks Sentinel for the current primary, kills it
 ```
 
-**Show:** the Sentinel terminal prints `+switch-master` within a few seconds. Queue depth stalls briefly in Grafana, then keeps moving.
+**Show:** the Sentinel terminal prints `+switch-master` within a few seconds (the script prints the time). Queue depth stalls briefly in Grafana, then keeps moving. The script then waits until every worker claims new jobs (`ALL WORKERS JUDGING again …`) and names any worker its fetch watchdog restarted.
 
-**Say:** "Sentinel promoted a replica and the workers reconnected. Replication is asynchronous, so the last second of jobs may be lost. The reconciler finds those rows still `PENDING` in Postgres and re-queues them."
+**Say:** "Sentinel promoted a replica and the workers reconnected. Replication is asynchronous, so the last second of jobs may be lost. The reconciler finds those rows still `PENDING` in Postgres and re-queues them. The first rehearsal found that a worker idle at the moment of the failover can keep a dead connection and never fetch again (a BullMQ/ioredis interaction), so each worker now watches for 'jobs waiting, I take none' and restarts itself."
 
 ### Step 6 — Kafka goes down; judging doesn't care (1.5 min)
 
 ```bash
-docker compose stop kafka     # or: scripts/chaos/stop-kafka.sh 120 (prints the catch-up time)
+scripts/chaos/stop-kafka.sh 60    # stops Kafka for 60 s, starts it, prints the catch-up time
 ```
 
 **Show:**
@@ -177,10 +189,6 @@ docker compose stop kafka     # or: scripts/chaos/stop-kafka.sh 120 (prints the 
          pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) as backlog
   from pg_replication_slots;
   ```
-
-```bash
-docker compose start kafka
-```
 
 **Show:** Debezium lag spikes, then drains, and the leaderboard jumps to the correct state (measured: every event consumed ~12 s after Kafka is back, `docs/benchmarks.md` Phase 4).
 
@@ -198,7 +206,8 @@ scripts/rate-limit-burst.sh 20     # 20 submits from one (random, numeric) user 
 
 ### Step 8 (optional) — Network trouble
 
-Requires the `NET_ADMIN` capability and `iproute2` in the worker image:
+Not built: it needs the `NET_ADMIN` capability and `iproute2` in the worker image, and
+isn't part of `run-all.sh`. Sketch:
 
 ```bash
 docker exec judge-worker-1 tc qdisc add dev eth0 root netem delay 200ms loss 5%
@@ -210,8 +219,10 @@ docker exec judge-worker-1 tc qdisc del dev eth0 root
 
 ## Part D — Proof: the verification script (1 min, the most important screen)
 
-Stop the load test, wait for the queue to drain, then run `npm run verify`. That script
-runs the queries below and prints a pass/fail line for each.
+Stop the load test, wait for the queue to drain, then run `npm run verify` (add
+`-- --since <start of the run>` to check only the run's submissions; `run-all.sh` does).
+That script runs the queries below (the real ones are in `scripts/verify.ts`) and prints
+a pass/fail line for each.
 
 ```sql
 -- 1. Nothing lost: every submission reached a terminal state
@@ -248,15 +259,19 @@ from submission_log;                                                        -- e
 ```
 
 5. **Leaderboard matches the database:** the script reads `ZREVRANGE leaderboard:top-k-frequent 0 -1 WITHSCORES`, recomputes the expected rank value from `submissions`, and compares the two.
+6. **Every event was consumed:** the leaderboard and analytics consumer groups have committed every message on `submission.judged` (lag 0). Check 5 alone can pass with a dead consumer, when the events it missed don't beat anyone's best.
 
-**Expected output:**
+**Expected output** (format of `scripts/verify.ts`; numbers illustrative):
 
 ```
-✔ 2000/2000 submissions reached DONE or FAILED      (0 lost)
-✔ best scores match the recomputed maximum          (0 mismatches)
-✔ every DONE submission has exactly 1 event
-✔ Redis leaderboard matches the submissions table
-ℹ 31 submissions were retried or taken over — 0 duplicate results
+verify (submissions since 2026-12-13T10:00:00.000Z)
+✔ 663/663 submissions reached DONE or FAILED                    (0 lost or stuck; DONE 663)
+✔ best scores match the recomputed maximum                      (0 mismatches)
+✔ every DONE submission has exactly 1 event, every other none   (0 wrong; judged in the last 7 days)
+✔ Redis leaderboard matches the submissions table               (0 differences in 640 entries; waited 0.0 s)
+✔ Kafka consumers have applied every event                      (lag leaderboard=0 analytics=0; waited 0.0 s)
+ℹ 31 submissions were retried or taken over (max 3 claims) — 0 duplicate results
+PASS: all checks hold
 ```
 
 **Say:** "Starting containers proves nothing. This is the part that matters: after all of that, the results are exactly what they would have been with nothing going wrong."
@@ -270,16 +285,16 @@ from submission_log;                                                        -- e
   - the Grafana dashboard during Step 2
   - the Jaeger trace of one submission
   - the verification output
-- **Numbers to note down for the resume:**
+- **Numbers to note down for the resume** (rehearsal 4, the final code, 2026-12-13; details in `docs/benchmarks.md` Phase 5):
 
   | Measurement | Value |
   |---|---|
-  | Throughput, 1 worker → 4 workers (submissions/min) | |
-  | p95 time to verdict under load | |
-  | Recovery time after a worker crash (demo lease) | |
-  | Redis failover time (`+switch-master`) | |
-  | Leaderboard catch-up time after the Kafka outage | |
-  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 |
+  | Throughput, 1 worker → 4 workers (submissions/min) | 211 → 291–300 (Phase 3; the laptop's CPU is the limit past 2 workers) |
+  | p95 time to verdict under load | 47.4 s through the full chaos run (p50 4.2 s) |
+  | Recovery time after a worker crash (demo lease) | 48.2 s (lease 30 s; 38–52 s over rehearsals 2–4) |
+  | Redis failover time (`+switch-master`) | 6.7 s (all workers claiming again at 48.5 s) |
+  | Leaderboard catch-up time after the Kafka outage | 16.3 s after a 60 s outage (82 judged meanwhile) |
+  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 (661 submissions, all 5 `verify` checks pass) |
 
 ---
 
@@ -301,8 +316,8 @@ The design needs no changes: workers only need network access to Redis and Postg
 
 ## Rehearsal checklist
 
-- [ ] Full run-through end to end at least twice, timed (target ≤ 8 min).
+- [x] Full run-through end to end at least twice, timed (target ≤ 8 min). Rehearsal 1: 21 min (found the Redis-failover worker wedge); rehearsal 2: 6.8 min; rehearsal 3: 15.5 min (found the dead leaderboard client); rehearsal 4: 6.4 min, clean.
 - [ ] Each chaos step recovers within the time you say out loud.
-- [ ] `npm run verify` passes after a full chaos run.
+- [x] `npm run verify` passes after a full chaos run.
 - [ ] A fallback recording is ready in case the live demo misbehaves.
 - [ ] Data is reset and containers are healthy right before you present.
