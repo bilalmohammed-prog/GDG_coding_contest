@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Full DEMO.md rehearsal: Part C (Steps 1–7) under a steady load, then Part D (verify).
 #
-#   export COMPOSE_ENV_FILES=.env.demo        # the stack must run with demo timings
+#   export COMPOSE_ENV_FILES=.env,.env.demo   # the stack must run with demo timings (.env.demo alone if no .env)
 #   scripts/chaos/run-all.sh                  # or: npm run demo
 #
 # Env: DEMO_RATE (submits/s, default 2), DEMO_LOAD_SECONDS (default 330),
@@ -30,7 +30,10 @@ worker1=$(docker compose ps -q worker | head -1)
 lease=$(container_env "$worker1" LEASE_SECONDS)
 if [ "${lease:-90}" -gt 30 ] && [ -z "${DEMO_ALLOW_PROD_TIMINGS:-}" ]; then
   log "workers run with LEASE_SECONDS=${lease:-90}: start the stack with demo timings first:"
-  log "  export COMPOSE_ENV_FILES=.env.demo; docker compose up -d --scale api=3 --scale worker=4"
+  envfiles=.env.demo
+  [ -f .env ] && envfiles=.env,.env.demo   # keep your own .env, demo values on top
+  log "  export COMPOSE_ENV_FILES=$envfiles; docker compose up -d --scale api=3 --scale worker=4"
+  log "  (in the same shell as any POSTGRES_HOST_PORT / REDIS_HOST_PORT exports, see LOCAL_SETUP.md)"
   log "(or set DEMO_ALLOW_PROD_TIMINGS=1 to run anyway, with slow recoveries)"
   exit 1
 fi
