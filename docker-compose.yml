@@ -198,6 +198,9 @@ services:
       # BENCHMARKS ONLY: start anyway when oversubscribed (verdicts near the limit drift).
       ALLOW_CPU_OVERSUBSCRIPTION: ${ALLOW_CPU_OVERSUBSCRIPTION:-0}
       CONTAINER_TIMEOUT_SECONDS: ${CONTAINER_TIMEOUT_SECONDS:-30}
+      # Claim lease; must exceed CONTAINER_TIMEOUT_SECONDS + 15 s or the worker refuses to
+      # start (CLAUDE.md invariant #5). Demo: 30 with a 10 s timeout (.env.demo).
+      LEASE_SECONDS: ${LEASE_SECONDS:-90}
       JOB_DIR: /tmp/judge-jobs
       # Local benchmarks only: pin sandboxes to these CPUs (LOCAL_SETUP.md).
       SANDBOX_CPUSET: ${SANDBOX_CPUSET:-}

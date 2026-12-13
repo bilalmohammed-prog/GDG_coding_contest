@@ -18,7 +18,9 @@
     "verify": "tsx scripts/verify.ts",
     "bench:db": "tsx scripts/bench-db.ts",
     "bench:ratelimit": "tsx scripts/bench-ratelimit.ts",
-    "leaderboard:rebuild": "tsx src/leaderboard/rebuild.ts"
+    "leaderboard:rebuild": "tsx src/leaderboard/rebuild.ts",
+    "reset": "docker compose run --rm --no-deps migrate node dist/scripts/reset.js",
+    "demo": "bash scripts/chaos/run-all.sh"
   },
   "keywords": [],
   "author": "",

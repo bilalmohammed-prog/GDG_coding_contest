@@ -14,9 +14,12 @@
 //      consistent, so this check retries for up to --wait-leaderboard seconds
 //      (default 30) before failing. Always over the whole board, whatever --since.
 //
-// Also reported, not checked (v2): rows claimed more than once (attempts > 1). Each
-// is a retry, a lease takeover or a duplicate run that the claim / conditional commit
-// absorbed; after a chaos run it shows the recovery paths were actually exercised.
+// 5. Reported, not checked: rows claimed more than once (attempts > 1), each a retry,
+//    a lease takeover or a duplicate run, and how many duplicate RESULTS came of them
+//    (DONE rows with more than one event; must be 0, which check 3 enforces). After a
+//    chaos run it shows the recovery paths were actually exercised (DEMO.md Part D).
+//
+// Output: one ✔/✘ line per check, then the ℹ line; details under a failed check.
 //
 // Usage: npm run verify [-- --since <ISO timestamp>] [--wait-leaderboard <s>] [--skip-leaderboard]
 //        (exit code 1 on any failure; Redis from REDIS_URL, e.g. redis://localhost:6380)
@@ -27,11 +30,12 @@ import { createRedis } from '../src/shared/redis.js';
 import { describeMismatch, diff, expectedFromDb, readLive } from '../src/leaderboard/store.js';
 import type { Mismatch } from '../src/leaderboard/store.js';
 
-type Check = { name: string; failures: number; detail: string[] };
+export type Check = { name: string; note: string; failures: number; detail: string[] };
+export type Report = { checks: Check[]; retried: number; maxAttempts: number | null; duplicateResults: number };
 
 const SAMPLE = 5;
 
-export async function verify(databaseUrl = config.databaseUrl, since?: string, retentionDays = config.outboxRetentionDays): Promise<Check[]> {
+export async function verify(databaseUrl = config.databaseUrl, since?: string, retentionDays = config.outboxRetentionDays): Promise<Report> {
   const client = new pg.Client({ connectionString: databaseUrl });
   await client.connect();
   try {
@@ -43,7 +47,9 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string, r
       `SELECT status, count(*)::int AS n FROM submission_log WHERE created_at >= $1 GROUP BY status ORDER BY status`,
       [sinceTs],
     );
-    console.log(`[verify] rows: ${counts.rows.map((r) => `${r.status}=${r.n}`).join(' ') || 'none'}`);
+    const total = counts.rows.reduce((n, r) => n + r.n, 0);
+    const terminal = counts.rows.filter((r) => r.status === 'DONE' || r.status === 'FAILED').reduce((n, r) => n + r.n, 0);
+    const byStatus = counts.rows.map((r) => `${r.status} ${r.n}`).join(', ') || 'none';
 
     const retried = await client.query<{ n: number; max: number | null; by_status: string | null }>(
       `SELECT count(*)::int AS n, max(attempts) AS max,
@@ -52,8 +58,6 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string, r
       [sinceTs],
     );
     const r = retried.rows[0]!;
-    console.log(`[verify] claimed more than once (absorbed retries/duplicates): ${r.n}` +
-      (r.n ? `, max attempts ${r.max}, now ${r.by_status}` : ''));
 
     const stuck = await client.query<{ id: string; status: string; attempts: number }>(
       `SELECT id, status, attempts FROM submission_log
@@ -108,27 +112,38 @@ export async function verify(databaseUrl = config.databaseUrl, since?: string, r
     );
     await client.query('COMMIT');
 
-    return [
-      {
-        name: 'every row terminal (DONE/FAILED)',
-        failures: stuck.rowCount ?? 0,
-        detail: stuck.rows.slice(0, SAMPLE).map((r) => `${r.id} ${r.status} attempts=${r.attempts}`),
-      },
-      {
-        name: 'best scores match recomputed maximum',
-        failures: scores.rowCount ?? 0,
-        detail: scores.rows.slice(0, SAMPLE).map((r) =>
-          `user=${r.user_id} ${r.problem_id}: expected ${r.expected}/${r.expected_instr}, stored ${r.actual}/${r.actual_instr}`),
-      },
-      {
-        name: `one outbox event per DONE row, none otherwise (judged in the last ${retentionDays} days)`,
-        failures: (events.rowCount ?? 0) + orphanEvents.rows[0]!.n,
-        detail: [
-          ...events.rows.slice(0, SAMPLE).map((r) => `${r.id} ${r.status}: ${r.n} events`),
-          ...(orphanEvents.rows[0]!.n ? [`${orphanEvents.rows[0]!.n} events with no submission`] : []),
-        ],
-      },
-    ];
+    const stuckN = stuck.rowCount ?? 0;
+    const mismatches = scores.rowCount ?? 0;
+    const badEvents = (events.rowCount ?? 0) + orphanEvents.rows[0]!.n;
+    return {
+      checks: [
+        {
+          name: `${terminal}/${total} submissions reached DONE or FAILED`,
+          note: `${stuckN} lost or stuck; ${byStatus}`,
+          failures: stuckN,
+          detail: stuck.rows.slice(0, SAMPLE).map((r) => `${r.id} ${r.status} attempts=${r.attempts}`),
+        },
+        {
+          name: 'best scores match the recomputed maximum',
+          note: `${mismatches} mismatches`,
+          failures: mismatches,
+          detail: scores.rows.slice(0, SAMPLE).map((r) =>
+            `user=${r.user_id} ${r.problem_id}: expected ${r.expected}/${r.expected_instr}, stored ${r.actual}/${r.actual_instr}`),
+        },
+        {
+          name: 'every DONE submission has exactly 1 event, every other none',
+          note: `${badEvents} wrong; judged in the last ${retentionDays} days`,
+          failures: badEvents,
+          detail: [
+            ...events.rows.slice(0, SAMPLE).map((r) => `${r.id} ${r.status}: ${r.n} events`),
+            ...(orphanEvents.rows[0]!.n ? [`${orphanEvents.rows[0]!.n} events with no submission`] : []),
+          ],
+        },
+      ],
+      retried: r.n,
+      maxAttempts: r.max,
+      duplicateResults: events.rows.filter((e) => e.status === 'DONE' && e.n > 1).length,
+    };
   } finally {
     await client.end();
   }
@@ -159,10 +174,27 @@ export async function verifyLeaderboard(databaseUrl = config.databaseUrl, waitSe
   }
   const waited = ((Date.now() - t0) / 1000).toFixed(1);
   return {
-    name: `Redis leaderboard matches the submissions table (${entries} entries, ${waited} s)`,
+    name: 'Redis leaderboard matches the submissions table',
+    note: `${mismatches.length} differences in ${entries} entries; waited ${waited} s`,
     failures: mismatches.length,
     detail: mismatches.slice(0, SAMPLE).map(describeMismatch),
   };
+}
+
+/** The DEMO.md Part D screen: one ✔/✘ line per check, then the ℹ line. */
+export function formatReport(checks: readonly Check[], report: Pick<Report, 'retried' | 'maxAttempts' | 'duplicateResults'>, since?: string): string {
+  const width = Math.max(...checks.map((c) => c.name.length)) + 2;
+  const lines = [`verify${since ? ` (submissions since ${since})` : ' (all submissions)'}`];
+  for (const c of checks) {
+    lines.push(`${c.failures === 0 ? '✔' : '✘'} ${c.name.padEnd(width)}(${c.note})`);
+    for (const d of c.detail) lines.push(`    ${d}`);
+  }
+  lines.push(`ℹ ${report.retried} submissions were retried or taken over` +
+    (report.retried ? ` (max ${report.maxAttempts} claims)` : '') +
+    ` — ${report.duplicateResults} duplicate results`);
+  const failed = checks.filter((c) => c.failures > 0).length;
+  lines.push(failed === 0 ? 'PASS: all checks hold' : `FAIL: ${failed} check(s) failed`);
+  return lines.join('\n');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -174,12 +206,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wait = Number(arg('--wait-leaderboard') ?? 30);
   const skipLeaderboard = process.argv.includes('--skip-leaderboard');
   verify(config.databaseUrl, since)
-    .then(async (checks) => (skipLeaderboard ? checks : [...checks, await verifyLeaderboard(config.databaseUrl, wait)]))
-    .then((checks) => {
-      for (const c of checks) {
-        console.log(`[verify] ${c.failures === 0 ? 'PASS' : 'FAIL'}  ${c.name}${c.failures ? ` (${c.failures})` : ''}`);
-        for (const d of c.detail) console.log(`           ${d}`);
-      }
+    .then(async (report) => {
+      const checks = skipLeaderboard ? report.checks : [...report.checks, await verifyLeaderboard(config.databaseUrl, wait)];
+      console.log(formatReport(checks, report, since));
       process.exit(checks.every((c) => c.failures === 0) ? 0 : 1);
     })
     .catch((err) => {
