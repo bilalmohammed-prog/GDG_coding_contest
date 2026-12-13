@@ -32,6 +32,12 @@ const JUDGE_BUCKETS = [0.25, 0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 30];
 // HTTP handlers and the event path: milliseconds to seconds.
 const FAST_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5];
 
+// A labelled series only exists after its first increment, and increase() can't see
+// that first step (it has no earlier sample). Known label values start at 0 instead.
+function zero<L extends string>(counter: client.Counter<L>, values: readonly Partial<Record<L, string>>[]): void {
+  for (const labels of values) counter.inc(labels, 0);
+}
+
 function once<T>(make: (reg: Registry) => T): (reg?: Registry) => T {
   const cache = new WeakMap<Registry, T>();
   return (reg = registry) => {
@@ -41,7 +47,7 @@ function once<T>(make: (reg: Registry) => T): (reg?: Registry) => T {
   };
 }
 
-export const apiMetrics = once((reg) => ({
+export const apiMetrics = once((reg) => withZeros({
   requests: new client.Counter({
     name: 'api_requests_total',
     help: 'HTTP requests answered, by route and status code',
@@ -66,7 +72,7 @@ export const apiMetrics = once((reg) => ({
     help: 'Submits saved but not enqueued (Redis down or slow); the reconciler enqueues them',
     registers: [reg],
   }),
-}));
+}, (m) => zero(m.rejections, [{ layer: 'ip' }, { layer: 'user' }, { layer: 'backpressure' }])));
 
 export const workerMetrics = once((reg) => ({
   jobs: new client.Counter({
@@ -120,7 +126,7 @@ export const workerMetrics = once((reg) => ({
   }),
 }));
 
-export const reconcilerMetrics = once((reg) => ({
+export const reconcilerMetrics = once((reg) => withZeros({
   requeues: new client.Counter({
     name: 'reconciler_requeues_total',
     help: 'Stale submissions put back on the queue: reason added (no job) or readded (finished job)',
@@ -143,6 +149,9 @@ export const reconcilerMetrics = once((reg) => ({
     help: 'event_outbox rows deleted by the retention cleanup',
     registers: [reg],
   }),
+}, (m) => {
+  zero(m.requeues, [{ reason: 'added' }, { reason: 'readded' }]);
+  zero(m.passes, [{ result: 'locked' }, { result: 'skipped' }, { result: 'error' }]);
 }));
 
 export const eventMetrics = once((reg) => ({
@@ -160,6 +169,11 @@ export const eventMetrics = once((reg) => ({
     registers: [reg],
   }),
 }));
+
+function withZeros<T>(metrics: T, init: (m: T) => void): T {
+  init(metrics);
+  return metrics;
+}
 
 /** Express-style handler body: the registry in Prometheus text format. */
 export async function metricsText(reg: Registry = registry): Promise<{ contentType: string; body: string }> {

@@ -22,6 +22,9 @@ import { createRedis } from '../shared/redis.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 import { topN } from './store.js';
 import type { UpdateMessage } from './consumer.js';
+import { getLogger } from '../shared/logger.js';
+
+const log = getLogger('leaderboard');
 
 const PROBLEMS = Object.keys(PROBLEM_REGISTRY);
 
@@ -87,7 +90,7 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
     pending.add(problemId);
     setTimeout(() => {
       pending.delete(problemId);
-      push(problemId).catch((err: Error) => console.error(`[leaderboard] push ${problemId}: ${err.message}`));
+      push(problemId).catch((err: Error) => log.error(`push ${problemId}: ${err.message}`));
     }, wait);
   };
 
@@ -106,7 +109,7 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
       ws.on('close', () => set.delete(ws));
       snapshot(problemId)
         .then((s) => ws.send(JSON.stringify(s)))
-        .catch((err: Error) => console.error(`[leaderboard] snapshot ${problemId}: ${err.message}`));
+        .catch((err: Error) => log.error(`snapshot ${problemId}: ${err.message}`));
     });
   });
 

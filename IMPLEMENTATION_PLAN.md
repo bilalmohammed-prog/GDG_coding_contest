@@ -300,11 +300,11 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - [x] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
 
 **5.2 Dashboards, tracing, logs**
-- [ ] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).
-- [ ] OpenTelemetry:
+- [x] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).
+- [x] OpenTelemetry:
   - API → BullMQ job data (`traceparent`) → worker → `event_outbox` (store `traceparent`; have Debezium's outbox router put it in a Kafka header) → leaderboard consumer
   - Jaeger in compose
-- [ ] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
+- [x] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
 
 **5.3 Demo tooling**
 - [ ] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.

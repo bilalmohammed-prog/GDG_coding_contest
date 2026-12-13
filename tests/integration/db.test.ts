@@ -132,6 +132,28 @@ describe('commit_result', () => {
   });
 });
 
+describe('trace context (migration 0008)', () => {
+  it("commit_result copies the row's traceparent into the outbox event", async () => {
+    const tp = `00-${randomUUID().replace(/-/g, '')}-b7ad6b7169203331-01`;
+    const id = await insertSubmission(newUser());
+    await db.query('UPDATE submission_log SET traceparent = $2 WHERE id = $1', [id, tp]);
+    await claim(id, 'w1');
+    expect(await commit(id, 'ACCEPTED', 15, 100)).toBe(true);
+    const { rows } = await db.query<{ traceparent: string | null }>(
+      `SELECT traceparent FROM event_outbox WHERE payload->>'submissionId' = $1`, [id]);
+    expect(rows).toEqual([{ traceparent: tp }]);
+  });
+
+  it('writes NULL when the submission has no trace (tracing off)', async () => {
+    const id = await insertSubmission(newUser());
+    await claim(id, 'w1');
+    await commit(id, 'WRONG_ANSWER', 0, 50);
+    const { rows } = await db.query<{ traceparent: string | null }>(
+      `SELECT traceparent FROM event_outbox WHERE payload->>'submissionId' = $1`, [id]);
+    expect(rows).toEqual([{ traceparent: null }]);
+  });
+});
+
 describe('release_submission / mark_failed', () => {
   it('only the lease holder can release; released rows are claimable again', async () => {
     const id = await insertSubmission(newUser());

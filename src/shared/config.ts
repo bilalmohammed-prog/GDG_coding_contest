@@ -180,6 +180,13 @@ export function loadConfig(env: Env = process.env) {
     // HTTP server of their own (worker, reconciler, analytics). The API and the
     // leaderboard serve /metrics on PORT / LEADERBOARD_PORT.
     metricsPort: int(env, 'METRICS_PORT', 9100),
+    // Service name on logs and traces (compose sets one per service).
+    serviceName: str(env, 'OTEL_SERVICE_NAME', 'judge'),
+    // OTLP/HTTP endpoint of the trace collector (Jaeger), e.g. http://jaeger:4318.
+    // Empty: tracing is off (host-side dev and tests); spans are no-ops.
+    otelEndpoint: str(env, 'OTEL_EXPORTER_OTLP_ENDPOINT', ''),
+    // pino level: trace, debug, info, warn, error, fatal, silent.
+    logLevel: str(env, 'LOG_LEVEL', 'info'),
 
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),

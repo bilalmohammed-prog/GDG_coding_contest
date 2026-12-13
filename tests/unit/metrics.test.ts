@@ -46,3 +46,16 @@ describe('metrics', () => {
     expect(text).not.toContain('judge_jobs_completed_total');
   });
 });
+
+describe('zero-initialised series', () => {
+  it('exposes known label values at 0 before any increment', async () => {
+    const { reconcilerMetrics } = await import('../../src/shared/metrics.js');
+    const reg = new Registry();
+    reconcilerMetrics(reg);
+    apiMetrics(reg);
+    const text = await reg.metrics();
+    expect(text).toContain('reconciler_requeues_total{reason="added"} 0');
+    expect(text).toContain('reconciler_requeues_total{reason="readded"} 0');
+    expect(text).toContain('rate_limit_rejections_total{layer="backpressure"} 0');
+  });
+});

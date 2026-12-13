@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { config } from './config.js';
+import { getLogger } from './logger.js';
 
 // One pool per process. Postgres `numeric` (OID 1700) comes back as a string
 // by default; scores are small decimals, so parse them to numbers.
@@ -19,5 +20,5 @@ export const db = new pg.Pool({
 
 db.on('error', (err) => {
   // An idle client lost its connection; the pool replaces it. Log, don't crash.
-  console.error('[db] idle client error:', err.message);
+  getLogger('db').error({ err: err.message }, 'idle client error');
 });

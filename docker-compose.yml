@@ -13,6 +13,9 @@ x-app-env: &app-env
   # Clients ask the Sentinels for the current primary (src/shared/redis.ts).
   REDIS_SENTINELS: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
   REDIS_SENTINEL_NAME: judge-primary
+  # Traces to Jaeger (OTLP/HTTP). Services load src/shared/otel.ts with --import.
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
 
 x-redis-node: &redis-node
   image: redis:7
@@ -130,10 +133,11 @@ services:
 
   api:
     <<: *app
-    command: [node, dist/src/api/server.js]
+    command: [node, --import, ./dist/src/shared/otel.js, dist/src/api/server.js]
     labels: { prometheus.scrape: "true", prometheus.port: "3000" }
     environment:
       <<: *app-env
+      OTEL_SERVICE_NAME: api
       PORT: "3000"
       # Dev/test only: skip this fraction of enqueues to exercise the reconciler.
       FAULT_SKIP_ENQUEUE: ${FAULT_SKIP_ENQUEUE:-0}
@@ -180,12 +184,13 @@ services:
 
   worker:
     <<: *app
-    command: [node, dist/src/worker/worker.js]
+    command: [node, --import, ./dist/src/shared/otel.js, dist/src/worker/worker.js]
     labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     # Root to use the host Docker socket (its group id differs per machine).
     user: root
     environment:
       <<: *app-env
+      OTEL_SERVICE_NAME: worker
       # All workers' sandboxes on this machine must fit its physical cores, or a worker
       # refuses to start (src/worker/capacity.ts). E.g. 8 cores: 2 workers x 4.
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
@@ -215,10 +220,11 @@ services:
   # An advisory lock makes extra replicas harmless.
   reconciler:
     <<: *app
-    command: [node, dist/src/reconciler/reconciler.js]
+    command: [node, --import, ./dist/src/shared/otel.js, dist/src/reconciler/reconciler.js]
     labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     environment:
       <<: *app-env
+      OTEL_SERVICE_NAME: reconciler
       RECONCILER_INTERVAL_SECONDS: ${RECONCILER_INTERVAL_SECONDS:-30}
       RECONCILER_PENDING_AGE_SECONDS: ${RECONCILER_PENDING_AGE_SECONDS:-120}
       RECONCILER_GRACE_SECONDS: ${RECONCILER_GRACE_SECONDS:-30}
@@ -341,10 +347,11 @@ services:
   # reached through nginx at /leaderboard.
   leaderboard:
     <<: *app
-    command: [node, dist/src/leaderboard/consumer.js]
+    command: [node, --import, ./dist/src/shared/otel.js, dist/src/leaderboard/consumer.js]
     labels: { prometheus.scrape: "true", prometheus.port: "3001" }
     environment:
       <<: *app-env
+      OTEL_SERVICE_NAME: leaderboard
       KAFKA_BROKERS: kafka:9092
       LEADERBOARD_PORT: "3001"
     depends_on:
@@ -362,10 +369,11 @@ services:
   # Second, independent consumer group: verdict counts per problem.
   analytics:
     <<: *app
-    command: [node, dist/src/analytics/consumer.js]
+    command: [node, --import, ./dist/src/shared/otel.js, dist/src/analytics/consumer.js]
     labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     environment:
       <<: *app-env
+      OTEL_SERVICE_NAME: analytics
       KAFKA_BROKERS: kafka:9092
     depends_on:
       kafka-init: { condition: service_completed_successfully }
@@ -388,6 +396,35 @@ services:
     networks: [judge-net]
     depends_on:
       postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Trace collector and UI (OTLP on 4318, UI on 16686). In-memory: traces are gone after
+  # a restart, which is fine for a demo.
+  jaeger:
+    image: jaegertracing/jaeger:2.12.0
+    ports: ["127.0.0.1:${JAEGER_UI_HOST_PORT:-16686}:16686"]
+    networks: [judge-net]
+    restart: unless-stopped
+
+  # Dashboards (infra/grafana): "Judge — Distributed Demo" is provisioned from a file.
+  # Anonymous admin access: local demo only, bound to localhost.
+  grafana:
+    image: grafana/grafana:12.3.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/judge.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    # 3000 is often taken on a dev machine; 3002 by default.
+    ports: ["127.0.0.1:${GRAFANA_HOST_PORT:-3002}:3000"]
+    networks: [judge-net]
+    depends_on: [prometheus, jaeger]
     restart: unless-stopped
 
   # Finds every replica through Docker service discovery (infra/prometheus/prometheus.yml),

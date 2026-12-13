@@ -19,10 +19,14 @@ import type { Consumer } from 'kafkajs';
 import type { Redis } from 'ioredis';
 import { config } from '../shared/config.js';
 import type { Config } from '../shared/config.js';
-import { createKafka, parseJudgedEvent } from '../shared/kafka.js';
+import { createKafka, parseJudgedEvent, traceparentHeader } from '../shared/kafka.js';
+import { recordConsumedEvents } from '../shared/tracing.js';
 import type { JudgedEvent } from '../shared/kafka.js';
 import { eventMetrics, initMetrics, startMetricsServer } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
+import { getLogger } from '../shared/logger.js';
+
+const log = getLogger('analytics');
 
 const SCRIPT = readFileSync(new URL('./countEvent.lua', import.meta.url), 'utf8');
 
@@ -67,8 +71,13 @@ export async function startAnalytics(redis: CountingRedis, cfg: Config = config)
     eachBatchAutoResolve: false,
     eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning, isStale }) => {
       if (!isRunning() || isStale()) return;
-      const events = batch.messages.map((m) => parseJudgedEvent(m.value)).filter((e): e is JudgedEvent => e !== null);
+      const batchStart = Date.now();
+      const parsed = batch.messages.map((m) => ({ m, e: parseJudgedEvent(m.value) }));
+      const events = parsed.map((p) => p.e).filter((e): e is JudgedEvent => e !== null);
       const { counted, duplicates } = await countEvents(redis, events);
+      recordConsumedEvents(cfg.analyticsGroup, parsed.flatMap(({ m, e }) => (e
+        ? [{ submissionId: e.submissionId, traceparent: traceparentHeader(m), judgedAt: e.judgedAt, appendedAt: Number(m.timestamp) }]
+        : [])), batchStart, Date.now(), false); // the leaderboard records the Debezium hop
       const metrics = eventMetrics();
       metrics.events.inc({ group: cfg.analyticsGroup, result: 'counted' }, counted);
       metrics.events.inc({ group: cfg.analyticsGroup, result: 'duplicate' }, duplicates);
@@ -78,7 +87,7 @@ export async function startAnalytics(redis: CountingRedis, cfg: Config = config)
         if (Number.isFinite(judgedAt)) metrics.commitToApply.observe({ group: cfg.analyticsGroup }, (now - judgedAt) / 1000);
       }
       if (duplicates > 0) {
-        console.log(`[analytics] partition ${batch.partition}: ${counted} counted, ${duplicates} duplicate event(s) absorbed`);
+        log.info(`partition ${batch.partition}: ${counted} counted, ${duplicates} duplicate event(s) absorbed`);
       }
       const last = batch.messages.at(-1);
       if (last) resolveOffset(last.offset);
@@ -93,24 +102,24 @@ async function main(): Promise<void> {
   initMetrics('analytics');
   const metricsServer = startMetricsServer(config.metricsPort);
   const redis = withCountScript(createRedis('command'));
-  console.log(`[analytics] consuming ${config.kafkaTopic} as group ${config.analyticsGroup}; redis: ${describeRedis()}`);
+  log.info(`consuming ${config.kafkaTopic} as group ${config.analyticsGroup}; redis: ${describeRedis()}`);
   let consumer: Consumer | null = null;
   const start = async (): Promise<void> => {
     try {
       consumer = await startAnalytics(redis);
       consumer.on(consumer.events.CRASH, (e) => {
         const restart = (e.payload as { restart?: boolean }).restart;
-        console.error(`[analytics] consumer crashed: ${e.payload.error.message} (restart by kafkajs: ${restart})`);
+        log.error(`consumer crashed: ${e.payload.error.message} (restart by kafkajs: ${restart})`);
         if (!restart) setTimeout(() => void consumer?.disconnect().finally(() => void start()), 5_000);
       });
     } catch (err) {
-      console.error(`[analytics] consumer start failed: ${(err as Error).message}; retrying in 5 s`);
+      log.error(`consumer start failed: ${(err as Error).message}; retrying in 5 s`);
       setTimeout(() => void start(), 5_000);
     }
   };
   await start();
   const shutdown = async (signal: string) => {
-    console.log(`[analytics] ${signal} received, stopping`);
+    log.info(`${signal} received, stopping`);
     await consumer?.disconnect().catch(() => undefined);
     metricsServer.close();
     redis.disconnect();

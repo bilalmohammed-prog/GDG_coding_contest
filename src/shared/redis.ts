@@ -7,6 +7,9 @@ import { Redis } from 'ioredis';
 import type { RedisOptions } from 'ioredis';
 import { config } from './config.js';
 import type { Config } from './config.js';
+import { getLogger } from './logger.js';
+
+const log = getLogger('redis');
 
 // ioredis's constructor types `replyMapping` more narrowly than RedisOptions does, which
 // clashes under exactOptionalPropertyTypes; we never set it.
@@ -49,7 +52,7 @@ export function createRedis(role: RedisRole, cfg: Config = config): Redis {
     ? new Redis(cfg.redisUrl, options)
     : new Redis(options);
   // Without a listener, ioredis logs every reconnect error as unhandled. Log tersely.
-  client.on('error', (err: Error) => console.error(`[redis] ${role}: ${err.message}`));
+  client.on('error', (err: Error) => log.error({ role, err: err.message }, 'redis connection error'));
   return client;
 }
 

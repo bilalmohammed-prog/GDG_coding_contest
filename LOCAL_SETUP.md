@@ -56,6 +56,8 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `leaderboard` | `judge-app` | none (3001 inside, reached through `nginx` at `/leaderboard`) | Kafka consumer (group `leaderboard`) → `leaderboard:{problemId}` sorted sets; live page + WebSocket |
 | `analytics` | `judge-app` | none | Kafka consumer (group `analytics`): verdicts per problem, duplicate-event counter |
 | `postgres-exporter` | `quay.io/prometheuscommunity/postgres-exporter:v0.18.1` | none (9187 inside) | Postgres metrics for Prometheus, including the Debezium slot's WAL backlog |
+| `jaeger` | `jaegertracing/jaeger:2.12.0` | `127.0.0.1:16686` → `16686` (UI); OTLP/HTTP on 4318 inside | Trace collector + UI, in memory (traces are gone after a restart) |
+| `grafana` | `grafana/grafana:12.3.0` | `127.0.0.1:3002` → `3000` | "Judge — Distributed Demo" dashboard (home page), provisioned from `infra/grafana/`; anonymous admin, local only |
 | `prometheus` | `prom/prometheus:v3.8.0` | `127.0.0.1:9090` → `9090` | Scrapes every container labelled `prometheus.scrape=true` (Docker service discovery, Docker socket read-only); alert rules in `infra/prometheus/alerts.yml` |
 
 Postgres and Redis are bound to `127.0.0.1` only. Nginx on 8080 listens on all interfaces.
@@ -192,6 +194,9 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `LEADERBOARD_PUSH_INTERVAL_MS` | `250` | | At most one snapshot per problem per interval |
 | `WEB_DIR` | `web` | | Static pages (`leaderboard.html`) |
 | `METRICS_PORT` | `9100` | | `/metrics` port of the worker, reconciler and analytics consumer |
+| `OTEL_SERVICE_NAME` | `judge` | one per service (`api`, `worker`, …) | Service name on logs and traces |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | empty (tracing off) | `http://jaeger:4318` | Trace collector. Services load `dist/src/shared/otel.js` with `node --import`; empty turns tracing off |
+| `LOG_LEVEL` | `info` (`warn` under vitest) | `${LOG_LEVEL:-info}` | pino level |
 
 Compose-only (picks the host ports):
 
@@ -203,6 +208,8 @@ Compose-only (picks the host ports):
 | `KAFKA_HOST_PORT` | `9094` | `9094` (host listener, also advertised to host clients) |
 | `CONNECT_HOST_PORT` | `8083` | `8083` (Kafka Connect REST) |
 | `PROMETHEUS_HOST_PORT` | `9090` | `9090` (Prometheus UI and API) |
+| `GRAFANA_HOST_PORT` | `3002` | `3002` (3000 is taken on this machine) |
+| `JAEGER_UI_HOST_PORT` | `16686` | `16686` |
 | `DEBEZIUM_DB_PASSWORD` | `debezium` | must match the role's password in `migrations/0006_debezium.sql` |
 | `SCHEDULED_REBALANCE_MAX_DELAY_MS` | `0` in compose (Connect's own default 300000) | keep `0` with one Connect worker: otherwise the connector stays unassigned for 5 min after Kafka or Connect restarts |
 
@@ -247,6 +254,7 @@ user can't write there. Give it its own folder: `JOB_DIR=/tmp/judge-jobs-dev npm
 
 ```bash
 docker compose logs -f worker                  # follow worker logs
+docker compose logs -f --no-log-prefix worker | npx pino-pretty   # the same JSON lines, readable
 docker compose up -d --build worker api        # rebuild after code changes (keep the export!)
 python load_test.py --url http://localhost:8080
 

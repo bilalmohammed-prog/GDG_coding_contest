@@ -10,12 +10,17 @@ import type { Consumer, EachBatchPayload } from 'kafkajs';
 import type { Redis } from 'ioredis';
 import { config } from '../shared/config.js';
 import type { Config } from '../shared/config.js';
-import { createKafka, parseJudgedEvent } from '../shared/kafka.js';
+import { createKafka, parseJudgedEvent, traceparentHeader } from '../shared/kafka.js';
+import { recordConsumedEvents } from '../shared/tracing.js';
+import type { ConsumedEvent } from '../shared/tracing.js';
 import type { JudgedEvent } from '../shared/kafka.js';
 import { eventMetrics, initMetrics } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { applyEvents, entryFor } from './store.js';
 import { startLeaderboardServer } from './ws.js';
+import { getLogger } from '../shared/logger.js';
+
+const log = getLogger('leaderboard');
 
 /** What the consumer announces on the pub/sub channel after each batch. */
 export type UpdateMessage = { problems: string[]; judgedAt: string[] };
@@ -28,19 +33,25 @@ export async function handleBatch(
   if (!isRunning() || isStale()) return;
   const metrics = eventMetrics();
   const group = cfg.leaderboardGroup;
+  const batchStart = Date.now();
   const events: JudgedEvent[] = [];
+  const traced: ConsumedEvent[] = [];
   for (const message of batch.messages) {
     const event = parseJudgedEvent(message.value);
-    if (event) events.push(event);
+    if (event) {
+      events.push(event);
+      traced.push({ submissionId: event.submissionId, traceparent: traceparentHeader(message), judgedAt: event.judgedAt, appendedAt: Number(message.timestamp) });
+    }
     else {
       metrics.events.inc({ group, result: 'invalid' });
-      console.error(`[leaderboard] ${batch.topic}/${batch.partition}@${message.offset}: not a judged event, skipped`);
+      log.error(`${batch.topic}/${batch.partition}@${message.offset}: not a judged event, skipped`);
     }
   }
 
   // Throws on a Redis error: offsets stay unresolved and kafkajs retries the batch.
   const touched = await applyEvents(redis, events);
   const now = Date.now();
+  recordConsumedEvents(group, traced, batchStart, now);
   for (const e of events) {
     metrics.events.inc({ group, result: 'applied' });
     const judgedAt = Date.parse(e.judgedAt);
@@ -53,7 +64,7 @@ export async function handleBatch(
     };
     // Best effort: browsers miss one push at worst, the sets are already correct.
     await redis.publish(cfg.leaderboardChannel, JSON.stringify(update)).catch((err: Error) =>
-      console.error(`[leaderboard] publish failed: ${err.message}`));
+      log.error(`publish failed: ${err.message}`));
   }
 
   const last = batch.messages.at(-1);
@@ -78,8 +89,8 @@ async function main(): Promise<void> {
   initMetrics('leaderboard');
   const redis = createRedis('command');
   const server = await startLeaderboardServer(config);
-  console.log(
-    `[leaderboard] consuming ${config.kafkaTopic} as group ${config.leaderboardGroup} from ${config.kafkaBrokers.join(',')}; ` +
+  log.info(
+    `consuming ${config.kafkaTopic} as group ${config.leaderboardGroup} from ${config.kafkaBrokers.join(',')}; ` +
     `http+ws on :${config.leaderboardPort}; redis: ${describeRedis()}`,
   );
 
@@ -91,18 +102,18 @@ async function main(): Promise<void> {
       consumer = await startConsumer(redis);
       consumer.on(consumer.events.CRASH, (e) => {
         const restart = (e.payload as { restart?: boolean }).restart;
-        console.error(`[leaderboard] consumer crashed: ${e.payload.error.message} (restart by kafkajs: ${restart})`);
+        log.error(`consumer crashed: ${e.payload.error.message} (restart by kafkajs: ${restart})`);
         if (!restart) setTimeout(() => void consumer?.disconnect().finally(() => void start()), 5_000);
       });
     } catch (err) {
-      console.error(`[leaderboard] consumer start failed: ${(err as Error).message}; retrying in 5 s`);
+      log.error(`consumer start failed: ${(err as Error).message}; retrying in 5 s`);
       setTimeout(() => void start(), 5_000);
     }
   };
   await start();
 
   const shutdown = async (signal: string) => {
-    console.log(`[leaderboard] ${signal} received, stopping`);
+    log.info(`${signal} received, stopping`);
     await consumer?.disconnect().catch(() => undefined);
     await server.close();
     redis.disconnect();

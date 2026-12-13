@@ -7,11 +7,14 @@ import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import { createSubmissionQueue, enqueueSubmission } from '../shared/queue.js';
 import { apiMetrics, initMetrics, metricsText } from '../shared/metrics.js';
+import { getLogger } from '../shared/logger.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
+import { currentTraceparent } from '../shared/tracing.js';
 import { createRateLimiter, loadRateLimitScript } from './rateLimit.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 
 initMetrics('api');
+const log = getLogger('api');
 const metrics = apiMetrics();
 
 export const app = express();
@@ -19,7 +22,7 @@ const queue = createSubmissionQueue();
 const limiterRedis = createRedis('limiter');
 // Best effort: takeToken loads the script itself on NOSCRIPT.
 limiterRedis.once('ready', () => {
-  loadRateLimitScript(limiterRedis).catch((err: Error) => console.error(`[api] SCRIPT LOAD failed: ${err.message}`));
+  loadRateLimitScript(limiterRedis).catch((err: Error) => log.error({ err: err.message }, 'rate-limit SCRIPT LOAD failed'));
 });
 const rateLimit = createRateLimiter({
   redis: limiterRedis,
@@ -29,18 +32,18 @@ const rateLimit = createRateLimiter({
 });
 
 if (config.faultSkipEnqueue > 0) {
-  console.warn(`[api] FAULT INJECTION ON: skipping ${config.faultSkipEnqueue * 100}% of enqueues (FAULT_SKIP_ENQUEUE). Dev/test only.`);
+  log.warn({ faultSkipEnqueue: config.faultSkipEnqueue }, 'FAULT INJECTION ON: skipping enqueues (FAULT_SKIP_ENQUEUE). Dev/test only.');
 }
 
 // Resolves when the job is added; rejects after ENQUEUE_TIMEOUT_MS. On a timeout the
 // add may still land later, which is harmless (jobId dedup).
-async function enqueueWithTimeout(submissionId: string): Promise<void> {
+async function enqueueWithTimeout(submissionId: string, traceparent: string | null): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`enqueue timed out after ${config.enqueueTimeoutMs} ms`)), config.enqueueTimeoutMs);
   });
   try {
-    await Promise.race([enqueueSubmission(queue, submissionId), timeout]);
+    await Promise.race([enqueueSubmission(queue, submissionId, traceparent), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -92,16 +95,19 @@ app.post('/api/submit', rateLimit, async (req, res) => {
     return res.status(400).json({ error: `Unknown problemId: ${problemId}` });
   }
 
-  // 1. Save. A retried request (same user + key) returns the original row.
+  // 1. Save. A retried request (same user + key) returns the original row. The row
+  // keeps this request's trace context, so the worker and the Kafka consumers continue
+  // the same trace (migration 0008).
+  const traceparent = currentTraceparent();
   let submissionId: string;
   let status: string;
   try {
     const inserted = await db.query<{ id: string }>(
-      `INSERT INTO submission_log (user_id, problem_id, idempotency_key, code, language)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO submission_log (user_id, problem_id, idempotency_key, code, language, traceparent)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (user_id, idempotency_key) DO NOTHING
        RETURNING id`,
-      [userId, problemId, idempotencyKey, code, language],
+      [userId, problemId, idempotencyKey, code, language, traceparent],
     );
     const fresh = inserted.rows[0];
     if (fresh) {
@@ -118,7 +124,7 @@ app.post('/api/submit', rateLimit, async (req, res) => {
       status = row.status;
     }
   } catch (err) {
-    console.error('[api] could not save submission:', (err as Error).message);
+    log.error({ err: (err as Error).message }, 'could not save submission');
     return res.status(503).json({ error: 'Storage unavailable, retry with the same Idempotency-Key' });
   }
 
@@ -127,13 +133,13 @@ app.post('/api/submit', rateLimit, async (req, res) => {
   // failing over, the row is already saved, so still accept: the reconciler
   // enqueues it later (ARCHITECTURE.md §3.9).
   if (status === 'PENDING' && config.faultSkipEnqueue > 0 && Math.random() < config.faultSkipEnqueue) {
-    console.warn(`[api] FAULT_SKIP_ENQUEUE: not enqueueing ${submissionId}`);
+    log.warn({ submissionId }, 'FAULT_SKIP_ENQUEUE: not enqueueing');
   } else if (status === 'PENDING') {
     try {
-      await enqueueWithTimeout(submissionId);
+      await enqueueWithTimeout(submissionId, traceparent);
     } catch (err) {
       metrics.enqueueFailures.inc();
-      console.error(`[api] enqueue failed for ${submissionId} (row saved):`, (err as Error).message);
+      log.error({ submissionId, err: (err as Error).message }, 'enqueue failed (row saved; the reconciler enqueues it)');
     }
   }
 
@@ -162,7 +168,7 @@ app.get('/api/submission/:id', async (req, res) => {
     if (!row) return res.status(404).json({ error: 'Submission not found' });
     return res.json(row);
   } catch (err) {
-    console.error('[api] status lookup failed:', (err as Error).message);
+    log.error({ err: (err as Error).message }, 'status lookup failed');
     return res.status(503).json({ error: 'Storage unavailable' });
   }
 });
@@ -185,11 +191,11 @@ app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Re
 });
 
 const server = app.listen(config.port, () => {
-  console.log(`[api] listening on http://localhost:${config.port}, redis: ${describeRedis()}`);
+  log.info({ port: config.port, redis: describeRedis() }, 'listening');
 });
 
 async function shutdown(signal: string) {
-  console.log(`[api] ${signal} received, closing`);
+  log.info({ signal }, 'shutting down');
   server.close();
   await queue.close();
   limiterRedis.disconnect();

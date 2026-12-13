@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import type { NextFunction, Request, Response } from 'express';
 import type { Redis } from 'ioredis';
 import type { Config } from '../shared/config.js';
+import { getLogger } from '../shared/logger.js';
 
 // Next to this module in src/ (tsx) and in dist/ (copied by `npm run build`).
 const SCRIPT = readFileSync(new URL('./rateLimit.lua', import.meta.url), 'utf8');
@@ -83,10 +84,12 @@ export class QueueDepth {
       this.okAt = this.now();
     } catch (err) {
       // Keep the previous value; get() decides whether it is still fresh enough.
-      logThrottled('depth', `[ratelimit] queue depth unavailable: ${(err as Error).message}`);
+      logThrottled('depth', `queue depth unavailable: ${(err as Error).message}`);
     }
   }
 }
+
+const log = getLogger('ratelimit');
 
 // One log line per kind every 5 s: an outage would otherwise log once per request.
 const lastLog = new Map<string, number>();
@@ -94,7 +97,7 @@ function logThrottled(kind: string, message: string): void {
   const now = Date.now();
   if (now - (lastLog.get(kind) ?? 0) < 5_000) return;
   lastLog.set(kind, now);
-  console.error(message);
+  log.error(message);
 }
 
 export type RateLimitDeps = {
@@ -153,7 +156,7 @@ export function createRateLimiter(deps: RateLimitDeps) {
       try {
         result = await takeToken(redis, layer.key, layer.spec);
       } catch (err) {
-        logThrottled(layer.name, `[ratelimit] ${layer.name} limit skipped (fail open): ${(err as Error).message}`);
+        logThrottled(layer.name, `${layer.name} limit skipped (fail open): ${(err as Error).message}`);
         continue;
       }
       remaining = Math.min(remaining ?? Infinity, result.remaining);
