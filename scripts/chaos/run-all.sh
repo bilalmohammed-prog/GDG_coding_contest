@@ -93,7 +93,7 @@ log "non-terminal submissions left: $left"
 
 step "Part D: verify"
 set +e
-npx tsx scripts/verify.ts --since "$started" --wait-leaderboard 60
+npx tsx scripts/verify.ts --since "$started" --wait-leaderboard 60 --wait-consumers 60
 verdict=$?
 set -e
 

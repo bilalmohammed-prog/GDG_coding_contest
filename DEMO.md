@@ -259,6 +259,7 @@ from submission_log;                                                        -- e
 ```
 
 5. **Leaderboard matches the database:** the script reads `ZREVRANGE leaderboard:top-k-frequent 0 -1 WITHSCORES`, recomputes the expected rank value from `submissions`, and compares the two.
+6. **Every event was consumed:** the leaderboard and analytics consumer groups have committed every message on `submission.judged` (lag 0). Check 5 alone can pass with a dead consumer, when the events it missed don't beat anyone's best.
 
 **Expected output** (format of `scripts/verify.ts`; numbers illustrative):
 
@@ -268,6 +269,7 @@ verify (submissions since 2026-12-13T10:00:00.000Z)
 ✔ best scores match the recomputed maximum                      (0 mismatches)
 ✔ every DONE submission has exactly 1 event, every other none   (0 wrong; judged in the last 7 days)
 ✔ Redis leaderboard matches the submissions table               (0 differences in 640 entries; waited 0.0 s)
+✔ Kafka consumers have applied every event                      (lag leaderboard=0 analytics=0; waited 0.0 s)
 ℹ 31 submissions were retried or taken over (max 3 claims) — 0 duplicate results
 PASS: all checks hold
 ```

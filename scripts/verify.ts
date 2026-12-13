@@ -14,7 +14,14 @@
 //      consistent, so this check retries for up to --wait-leaderboard seconds
 //      (default 30) before failing. Always over the whole board, whatever --since.
 //
-// 5. Reported, not checked: rows claimed more than once (attempts > 1), each a retry,
+//   5. The Kafka consumer groups (leaderboard, analytics) have committed every event on
+//      the topic: lag 0, retried for up to --wait-consumers seconds (default 30). Check
+//      4 alone can pass with a dead leaderboard consumer when the unapplied events
+//      happen not to beat anyone's best (seen in the Phase 5 demo: the consumer
+//      crash-looped for 20 min after a Redis failover and verify still passed).
+//      Skip it with --skip-consumers; Kafka being unreachable is a failure.
+//
+// 6. Reported, not checked: rows claimed more than once (attempts > 1), each a retry,
 //    a lease takeover or a duplicate run, and how many duplicate RESULTS came of them
 //    (DONE rows with more than one event; must be 0, which check 3 enforces). After a
 //    chaos run it shows the recovery paths were actually exercised (DEMO.md Part D).
@@ -22,10 +29,12 @@
 // Output: one ✔/✘ line per check, then the ℹ line; details under a failed check.
 //
 // Usage: npm run verify [-- --since <ISO timestamp>] [--wait-leaderboard <s>] [--skip-leaderboard]
+//                         [--wait-consumers <s>] [--skip-consumers]
 //        (exit code 1 on any failure; Redis from REDIS_URL, e.g. redis://localhost:6380)
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { config } from '../src/shared/config.js';
+import { createKafka } from '../src/shared/kafka.js';
 import { createRedis } from '../src/shared/redis.js';
 import { describeMismatch, diff, expectedFromDb, readLive } from '../src/leaderboard/store.js';
 import type { Mismatch } from '../src/leaderboard/store.js';
@@ -181,6 +190,57 @@ export async function verifyLeaderboard(databaseUrl = config.databaseUrl, waitSe
   };
 }
 
+export type PartitionEnd = { partition: number; high: string; low: string };
+export type PartitionCommit = { partition: number; offset: string };
+
+/** Messages on the topic a group hasn't committed yet. No commit (-1) counts from low. */
+export function groupLag(ends: readonly PartitionEnd[], commits: readonly PartitionCommit[]): number {
+  const committed = new Map(commits.map((c) => [c.partition, Number(c.offset)]));
+  let lag = 0;
+  for (const e of ends) {
+    const low = Number(e.low);
+    const c = committed.get(e.partition) ?? -1;
+    lag += Math.max(0, Number(e.high) - (c < 0 ? low : Math.max(c, low)));
+  }
+  return lag;
+}
+
+/**
+ * Check 5: every consumer group has committed every event on the topic. Retries
+ * until the lag is 0 or waitSeconds pass.
+ */
+export async function verifyConsumers(waitSeconds = 30, groups = [config.leaderboardGroup, config.analyticsGroup]): Promise<Check> {
+  const name = 'Kafka consumers have applied every event';
+  const admin = createKafka(`verify-${process.pid}`).admin();
+  const t0 = Date.now();
+  let lags: [string, number][] = [];
+  try {
+    await admin.connect();
+    for (;;) {
+      const ends = await admin.fetchTopicOffsets(config.kafkaTopic);
+      lags = [];
+      for (const groupId of groups) {
+        const [topic] = await admin.fetchOffsets({ groupId, topics: [config.kafkaTopic] });
+        lags.push([groupId, groupLag(ends, topic?.partitions ?? [])]);
+      }
+      if (lags.every(([, l]) => l === 0) || Date.now() - t0 >= waitSeconds * 1000) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } catch (err) {
+    return { name, note: `Kafka unreachable: ${(err as Error).message}`, failures: 1, detail: [] };
+  } finally {
+    await admin.disconnect().catch(() => undefined);
+  }
+  const waited = ((Date.now() - t0) / 1000).toFixed(1);
+  const behind = lags.filter(([, l]) => l > 0);
+  return {
+    name,
+    note: `lag ${lags.map(([g, l]) => `${g}=${l}`).join(' ')}; waited ${waited} s`,
+    failures: behind.length,
+    detail: behind.map(([g, l]) => `group ${g} is ${l} events behind: is its consumer running? (docker compose logs ${g})`),
+  };
+}
+
 /** The DEMO.md Part D screen: one ✔/✘ line per check, then the ℹ line. */
 export function formatReport(checks: readonly Check[], report: Pick<Report, 'retried' | 'maxAttempts' | 'duplicateResults'>, since?: string): string {
   const width = Math.max(...checks.map((c) => c.name.length)) + 2;
@@ -205,9 +265,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const since = arg('--since');
   const wait = Number(arg('--wait-leaderboard') ?? 30);
   const skipLeaderboard = process.argv.includes('--skip-leaderboard');
+  const waitConsumers = Number(arg('--wait-consumers') ?? 30);
+  const skipConsumers = process.argv.includes('--skip-consumers');
   verify(config.databaseUrl, since)
     .then(async (report) => {
-      const checks = skipLeaderboard ? report.checks : [...report.checks, await verifyLeaderboard(config.databaseUrl, wait)];
+      const checks = [...report.checks];
+      if (!skipLeaderboard) checks.push(await verifyLeaderboard(config.databaseUrl, wait));
+      if (!skipConsumers) checks.push(await verifyConsumers(waitConsumers));
       console.log(formatReport(checks, report, since));
       process.exit(checks.every((c) => c.failures === 0) ? 0 : 1);
     })

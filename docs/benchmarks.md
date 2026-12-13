@@ -551,3 +551,38 @@ takeover happened; it now stays paused until the takeover. And `LOG_LEVEL=warn`,
 the chaos scripts for host tools, leaked into workers recreated by `docker compose up
 --scale`, hiding the zombie's info-level "duplicate run" line; compose now reads
 `SERVICE_LOG_LEVEL`.
+
+### Rehearsal 3 (same day, 16:53): verify passed with a dead leaderboard consumer
+
+661 submissions, `verify` PASS, but **931 s**. Steps 1–5 behaved: Step 3 recovered in
+51.9 s (30 s lease + up to 30 s until BullMQ's stall check; 38 s in rehearsal 2), Step 4
+took over 1/1 and refused the zombie's commit, and the Redis failover (6.4 s) wedged
+**two** workers; their fetch watchdogs restarted both (now exiting after 5 s instead of
+25 s) and every worker was claiming jobs again **52.1 s** after the kill.
+
+The overrun was Step 6. About 30 s after the Redis kill, before Kafka was stopped, the
+leaderboard consumer's Redis client died for good: every batch failed with `Connection is
+closed`, kafkajs restarted the consumer every ~20 s against the same dead client (2,022
+batch errors), and its healthcheck stayed green. Step 6 then waited 575 s for a lag that
+never moved (its loop counted 300 iterations of a ~1.5 s command; now 60 s by the clock).
+**`verify` still passed**: the 201 events it missed were the deliberately slow programs,
+whose scores beat nobody's best, so the board's values were right.
+
+Cause: ioredis's failover detector closes the connector on `+switch-master`; if that
+lands during the client's own Sentinel lookup (the old primary just died), the lookup
+returns into a closed connector, fails with "Connection is closed", and ioredis sets
+`end` without retrying. It didn't reproduce in 24 client-failovers in isolation (6
+command clients × 4 failovers, detector on and off); the worker wedge, by contrast,
+happened with the detector on and off (4/4 and 3–4/4 workers), so it is a separate
+BullMQ problem. The same `end` state reproduces deterministically by closing a client's
+connector while it connects (`tests/integration/redisLost.test.ts`).
+
+Fixes:
+- `createRedis` exits the process when a client ends without our code closing it
+  (ioredis otherwise retries forever, so `end` only follows our `quit()`/`disconnect()`);
+  Docker restarts the service.
+- `verify` check 5: every consumer group has committed every event (lag 0). Run against
+  this rehearsal's data with the dead consumer it reports `✘ … lag leaderboard=201`;
+  after the leaderboard was recreated it caught up and all five checks passed.
+- Step 4 counts takeovers from Postgres (`attempts > 1`); `increase()` over its window
+  had picked up Step 3's takeover and printed "+2.51" for one job.

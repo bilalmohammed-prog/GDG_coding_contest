@@ -42,10 +42,8 @@ while :; do
   sleep 2
 done
 frozen=$(since "$t0")
-# increase() over the frozen window, so a counter reset by a restarted worker can't
-# make the delta negative. +10 s covers the scrape interval.
-window=$(awk -v f="$frozen" 'BEGIN { printf "%d", f + 10 }')
-log "while frozen (${frozen}s): $finished of $held were taken over and finished by other workers (lease takeovers +$(prom "sum(increase(lease_takeovers_total[${window}s]))"))"
+taken=$(sql "SELECT count(*) FROM submission_log WHERE id IN ($ids) AND attempts > 1")
+log "while frozen (${frozen}s): $finished of $held were taken over and finished by other workers ($taken claimed again: lease takeovers)"
 
 since_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker unpause "$cid" >/dev/null
