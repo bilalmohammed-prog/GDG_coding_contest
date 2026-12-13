@@ -17,7 +17,7 @@ it (`ARCHITECTURE.md` §4), and every claim below is a test or a measured number
 **Stack:** TypeScript (Node 22, ESM) · Express · BullMQ · Redis + Sentinel · PostgreSQL ·
 Debezium · Kafka (KRaft) · Docker · Nginx · Prometheus · Grafana · OpenTelemetry/Jaeger · pino
 
-<!-- Demo GIF: record with DEMO.md Part E, save as docs/img/demo.gif, then uncomment.
+<!-- Demo GIF (IMPLEMENTATION_PLAN.md, Phase 6): record with DEMO.md Part E, save as docs/img/demo.gif, then uncomment.
 ![The demo: chaos steps on the left, Grafana on the right](docs/img/demo.gif)
 -->
 

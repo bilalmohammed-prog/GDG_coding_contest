@@ -317,13 +317,15 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 ### Exit criteria
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.
 - One submission's trace in Jaeger crosses every service.
-- Screen recording, screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
-- `README.md` rewritten: what it is, the architecture diagram, how to run it, the demo GIF and the numbers.
+- Screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
+- `README.md` rewritten: what it is, the architecture diagram, how to run it and the numbers.
+- (The screen recording and demo GIF moved to Phase 6 on 2026-12-13: recorded later, nothing depends on them.)
 
 ---
 
 ## Phase 6 — Stretch
 
+- [ ] **Demo recording (moved from Phase 5's exit criteria):** record a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other), cut a 60–90 s GIF of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`. Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`, 4 workers) and creates ~660 submissions.
 - [ ] **Public URL:** one small cloud VM running the same `docker-compose.yml`, with Caddy in front of Nginx for TLS. No code changes.
 - [ ] **Kubernetes:** kind or k3d, manifests or Helm, KEDA scaling workers on BullMQ queue depth.
 - [ ] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change.
