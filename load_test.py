@@ -58,6 +58,14 @@ HTTP_LIMITS = httpx.Limits(
 MAX_IN_FLIGHT = 200
 IN_FLIGHT = None  # asyncio.Semaphore, created inside the running loop
 
+# Per-request timing for the burst-stall investigation (docs/benchmarks.md, Phase 3):
+# with JUDGE_TIMING_CSV=<path>, each submit sends `X-Debug-Timing: 1` (Nginx then logs
+# its per-hop times, infra/nginx/nginx.conf) and one CSV row is written per submit:
+# idempotency key, time queued, time a slot was free (request starts), time answered,
+# status, replica. Join with Nginx's log on the key: scripts/analyze-timing.py.
+TIMING_CSV = os.environ.get("JUDGE_TIMING_CSV")
+TIMING_ROWS = []
+
 # ============================================================
 # 100 realistic contestant submissions
 #
@@ -10770,16 +10778,23 @@ async def send_submission(client, index, code):
     try:
         # One key per submission attempt: if this request is retried, the API
         # returns the same submissionId instead of creating a second one.
+        key = str(uuid.uuid4())
+        headers = {"Idempotency-Key": key}
+        if TIMING_CSV:
+            headers["X-Debug-Timing"] = "1"
         async with IN_FLIGHT:
+            started = time.time()
             response = await client.post(
                 API_URL,
                 json=payload,
-                headers={"Idempotency-Key": str(uuid.uuid4())},
+                headers=headers,
                 timeout=10.0,
             )
 
         code = response.status_code
         served_by = response.headers.get("x-served-by", "-")
+        if TIMING_CSV:
+            TIMING_ROWS.append((key, sent_at, started, time.time(), code, served_by))
         if code in (429, 503):
             if not QUIET:
                 print(f"[Job {index + 1:03d}] Rejected {code} by {served_by} "
@@ -11030,6 +11045,13 @@ async def main():
         if queue_time > 0:
             print(f"API Throughput      : {TOTAL_SUBMISSIONS / queue_time:.2f} req/sec")
         print("=" * 50)
+
+        if TIMING_CSV:
+            with open(TIMING_CSV, "w") as f:
+                f.write("key,queued,started,answered,status,served_by\n")
+                for row in TIMING_ROWS:
+                    f.write("%s,%.6f,%.6f,%.6f,%s,%s\n" % row)
+            print(f"Timing CSV          : {TIMING_CSV} ({len(TIMING_ROWS)} rows)")
 
         if SUBMIT_ONLY:
             lat = sorted(r for r in submit_latencies if r is not None)

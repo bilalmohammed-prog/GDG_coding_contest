@@ -351,6 +351,29 @@ row; the 1.0 – 1.4 s extra wait looks like a TCP retransmission timeout on the
 connections the client opens, but the cause is unconfirmed. Next step (Phase 5): per-hop
 timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run.
 
+*Phase 5 follow-up (2026-12-13): not reproduced.* Per-hop timing was added
+(`TIMING=1 scripts/bench-submit.sh`): Nginx logs `$request_time`,
+`$upstream_connect_time` and `$upstream_header_time` for requests flagged
+`X-Debug-Timing: 1`, `load_test.py` writes each request's start and answer time
+(`JUDGE_TIMING_CSV`), `scripts/analyze-timing.py` joins the two on the Idempotency-Key,
+and the host's TCP retransmission and drop counters are diffed per run. Same setup as the
+stalling runs (Nginx + 3 APIs, limiter on, 500 at once, runs 2 s apart, throwaway queue,
+1,500 rows closed with `mark_failed`), now with tracing on:
+
+| Run | req/s | client p50 / p95 / max | Time per request after it gets a slot, ms (p50 / p95 / max) |
+|---|---|---|---|
+| 1 | 661 | 454 / 638 / 660 ms | total 223/351/378 = before Nginx 119/164/174 + in Nginx 30/171/203 (API first byte 18/164/196, connect ≤ 1) + back 52/73/78 |
+| 2 | 734 | 422 / 587 / 611 ms | total 226/279/295 = 114/163/175 + 27/106/131 + 61/82/90 |
+| 3 | 752 | 378 / 568 / 593 ms | total 206/281/298 = 115/156/159 + 23/110/129 + 49/73/81 |
+
+No run stalled (0 requests over 500 ms), and the host counted no SYN retransmissions,
+retransmitted segments, TCP timeouts or listen drops during the runs. So the stall is
+still unexplained, and 0 of 3 runs is too few to call it gone (it was 3 of 9 and 5 of 6
+before). What the clean runs do show: with 200 in flight, about half of each request is
+spent before Nginx even sees it (~115 ms: the CPU-bound Python client opening the
+connection and sending), and Nginx + API take ~25 ms at p50. The client, not the server,
+stays the larger cost. If a stall comes back, `TIMING=1` shows which hop it lands in.
+
 **Cleanup.** These runs first went to the real queue with the workers stopped and left
 28,285 unjudged submissions; they were removed from the queue and closed with
 `mark_failed` ("benchmark submission, not judged"), and `npm run verify -- --since
