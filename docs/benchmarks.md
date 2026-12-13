@@ -747,3 +747,5 @@ The child bootstrap now preloads the modules the old driver had loaded (plus `he
 **Cost:** one Python start per test (7 per submission): +756 ms median per submission (+33%) in sandbox time. Not on the throughput path's limit today (the 8 physical-core cap is), but noted.
 
 **Adversarial tests:** 10 in `tests/integration/sandbox.test.ts` ("out-of-process measurement"), one per attack in the §3.6 table, all passing; all 207 tests pass.
+
+**End to end on the k3d workers** (`scripts/k8s-up.sh v3`, then `scripts/bench-keda.sh 20`): 20/20 judged by 4 v3 pods scaled up from 0 (Ready at +14 s), last verdict at +41.7 s; 18 ACCEPTED, 2 WRONG_ANSWER (the workload's time-limit cases); 0 lost, 0 retried, `verify` PASS.
