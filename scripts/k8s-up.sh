@@ -37,6 +37,13 @@ if ! k3d cluster list "$CLUSTER" >/dev/null 2>&1; then
     -v "$JOB_DIR:$JOB_DIR@server:0" --wait
 fi
 
+# KEDA (queue-depth autoscaling, k8s/keda.yaml), pinned.
+KEDA_VERSION=2.21.1
+if ! kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1; then
+  kubectl apply --server-side -f "https://github.com/kedacore/keda/releases/download/v$KEDA_VERSION/keda-$KEDA_VERSION.yaml"
+  kubectl -n keda wait --for=condition=Available deployment --all --timeout=5m
+fi
+
 # Compose workers would share the cores without being counted by the pods' check
 # (and the other way round): only one set of workers runs at a time.
 if [[ -n "$(docker compose ps -q worker 2>/dev/null)" ]]; then
@@ -49,4 +56,5 @@ k3d image import "$IMAGE" -c "$CLUSTER"
 # The version goes into the manifest (image tag and pod label, which the worker logs as
 # APP_VERSION) as it is applied: a changed version is a rolling update.
 sed -e "s#image: judge-app:k8s .*#image: $IMAGE#" -e "s#version: dev }#version: $VERSION }#" k8s/worker.yaml | kubectl apply -f -
+kubectl apply -f k8s/keda.yaml
 kubectl rollout status deployment/judge-worker --timeout=10m

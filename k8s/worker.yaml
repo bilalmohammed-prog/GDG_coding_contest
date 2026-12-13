@@ -41,8 +41,9 @@ metadata:
   name: judge-worker
   labels: { app: judge-worker }
 spec:
-  # 4 x WORKER_CONCURRENCY 2 = the laptop's 8 physical cores (LOCAL_SETUP.md).
-  replicas: 4
+  # No `replicas`: KEDA sets it from the queue depth (k8s/keda.yaml), 0 to 4; 4 x
+  # WORKER_CONCURRENCY 2 = the laptop's 8 physical cores. A replicas field here would be
+  # reset by every `kubectl apply`, fighting the autoscaler.
   selector:
     matchLabels: { app: judge-worker }
   strategy:
