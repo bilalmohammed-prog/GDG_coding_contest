@@ -513,7 +513,8 @@ checks only this run. Log: `tmp/rehearsal-2.log` (not committed).
 
 **Verdicts are reproducible through the chaos:** the load test sends the same 660
 programs in the same order each run, and all **659/659** programs present in both
-rehearsals got the same verdict and score in both (crash, takeover, failover, Kafka outage
+rehearsals 1 and 2 got the same verdict and score in both (over four rehearsals: 655/656,
+see rehearsal 4) (crash, takeover, failover, Kafka outage
 and 4 → 1 → 4 scaling hitting different submissions each time). The verdict mix changes
 over the run only because programs 400–659 are the deliberately inefficient ones (TLE on
 the large tests 6–7, partial credit); Grafana's verdict panel shows that shift.
@@ -586,3 +587,25 @@ Fixes:
   after the leaderboard was recreated it caught up and all five checks passed.
 - Step 4 counts takeovers from Postgres (`attempts > 1`); `increase()` over its window
   had picked up Step 3's takeover and printed "+2.51" for one job.
+
+### Rehearsal 4 (same day, 17:59): the final code, clean
+
+`npm run demo`, same setup. **385 s (6.4 min)**, 661 submissions, all **five** `verify`
+checks pass (0 lost, 0 mismatches, 0 wrong event counts, leaderboard 0 differences in 665
+entries, consumer lag 0/0), 0 duplicate results.
+
+| Step | Measured |
+|---|---|
+| Time to verdict (Postgres `created_at` → `DONE`) | p50 **4.2 s**, p95 **47.4 s**, max 63.2 s |
+| 2: 4 → 1 → 4 workers | backlog 0 → 54 with 1 worker; drained ~30 s after scaling back |
+| 3: worker SIGKILLed | terminal **48.2 s** after the kill (38.0 / 51.9 / 48.2 s in rehearsals 2–4) |
+| 4: worker frozen | 64.2 s frozen; 1/1 taken over; zombie commit refused |
+| 5: Redis primary killed | promoted in **6.7 s**; 1 worker wedged, restarted by its watchdog; all claiming again **48.5 s** after the kill. No service hit the Redis-client-ended exit this time (that path is covered by `tests/integration/redisLost.test.ts`, not yet by a full run) |
+| 6: Kafka stopped 60 s | **82** judged while down; consumers caught up **16.3 s** after Kafka started |
+| 7: 20 submits from one user | 3 accepted, 17 rejected over 3 replicas |
+
+**Verdicts across all four rehearsals:** of the 656 programs judged in every run, **655**
+got the same verdict and score each time. Program 19 got TLE on test 7 (1.5 s CPU limit,
+score 5.3) in rehearsals 1–2 and ACCEPTED (15.59) in 3–4, each judged in under 6 s: a
+solution right at the limit, where the core it lands on decides (Phase 1, "CPU time and
+hardware"). Rehearsal 2's "659/659" compared only two runs.

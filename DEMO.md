@@ -285,16 +285,16 @@ PASS: all checks hold
   - the Grafana dashboard during Step 2
   - the Jaeger trace of one submission
   - the verification output
-- **Numbers to note down for the resume** (rehearsal 2, 2026-12-13; details in `docs/benchmarks.md` Phase 5):
+- **Numbers to note down for the resume** (rehearsal 4, the final code, 2026-12-13; details in `docs/benchmarks.md` Phase 5):
 
   | Measurement | Value |
   |---|---|
   | Throughput, 1 worker → 4 workers (submissions/min) | 211 → 291–300 (Phase 3; the laptop's CPU is the limit past 2 workers) |
-  | p95 time to verdict under load | 66.8 s through the full chaos run (p50 3.8 s) |
-  | Recovery time after a worker crash (demo lease) | 38.0 s (lease 30 s) |
-  | Redis failover time (`+switch-master`) | 6.3 s |
-  | Leaderboard catch-up time after the Kafka outage | 11.0 s after a 60 s outage (64 judged meanwhile) |
-  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 (663 submissions, `verify` PASS) |
+  | p95 time to verdict under load | 47.4 s through the full chaos run (p50 4.2 s) |
+  | Recovery time after a worker crash (demo lease) | 48.2 s (lease 30 s; 38–52 s over rehearsals 2–4) |
+  | Redis failover time (`+switch-master`) | 6.7 s (all workers claiming again at 48.5 s) |
+  | Leaderboard catch-up time after the Kafka outage | 16.3 s after a 60 s outage (82 judged meanwhile) |
+  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 (661 submissions, all 5 `verify` checks pass) |
 
 ---
 
@@ -316,7 +316,7 @@ The design needs no changes: workers only need network access to Redis and Postg
 
 ## Rehearsal checklist
 
-- [x] Full run-through end to end at least twice, timed (target ≤ 8 min). Rehearsal 1: 21 min (found the Redis-failover worker wedge); rehearsal 2: 6.8 min.
+- [x] Full run-through end to end at least twice, timed (target ≤ 8 min). Rehearsal 1: 21 min (found the Redis-failover worker wedge); rehearsal 2: 6.8 min; rehearsal 3: 15.5 min (found the dead leaderboard client); rehearsal 4: 6.4 min, clean.
 - [ ] Each chaos step recovers within the time you say out loud.
 - [x] `npm run verify` passes after a full chaos run.
 - [ ] A fallback recording is ready in case the live demo misbehaves.

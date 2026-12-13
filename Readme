@@ -24,34 +24,38 @@ Debezium · Kafka (KRaft) · Docker · Nginx · Prometheus · Grafana · OpenTel
 ## The demo, in numbers
 
 One command, `npm run demo`, runs every chaos step of [`DEMO.md`](DEMO.md) while a load
-test submits 2 programs a second, then verifies the results against Postgres. Rehearsal
+test submits 2 programs a second, then verifies the results against Postgres. Final run
 of 2026-12-13 (3 APIs, 4 workers × 2 sandboxes, demo timings from `.env.demo`):
 
 | What happened | Measured |
 |---|---|
-| Whole run: 7 chaos steps + verification | **6.8 min**, 663 submissions |
+| Whole run: 7 chaos steps + verification | **6.4 min**, 661 submissions |
 | Submissions lost / best scores wrong / duplicate results | **0 / 0 / 0** (`verify` PASS) |
-| Same verdict and score for the same program across two chaos runs | **659 / 659** |
-| Time to verdict through all of it (submit → `DONE`) | p50 **3.8 s**, p95 **66.8 s** |
-| A worker SIGKILLed mid-judge | its submission done **38 s** later (30 s lease) |
+| Same verdict and score for the same program across four chaos runs | **655 / 656** (one program sits right at the CPU limit) |
+| Time to verdict through all of it (submit → `DONE`) | p50 **4.2 s**, p95 **47.4 s** |
+| A worker SIGKILLed mid-judge | its submission done **48 s** later (30 s lease; 38–52 s over four runs) |
 | A worker frozen past its lease, then woken up | taken over by another worker; the zombie's late commit **refused** |
-| Redis primary SIGKILLed | Sentinel promotes a replica in **6.3 s** |
-| Kafka stopped for 60 s | judging carried on (64 verdicts); leaderboard **caught up 11 s** after restart |
+| Redis primary SIGKILLed | Sentinel promotes a replica in **6.7 s**; a worker wedged by it restarts itself, all judging again at 48 s |
+| Kafka stopped for 60 s | judging carried on (82 verdicts); consumers **caught up 16 s** after restart |
 | 20 submits from one user, spread over 3 API replicas | 3 accepted, 17 rejected: the limit holds across replicas |
 | Throughput, 1 → 4 workers (500-submission bursts) | 211 → 291–300 verdicts/min, bounded by the laptop's 8 cores |
 
-The rehearsal before that one found a real bug. After a Redis failover, workers that were
-idle at the time never fetched again: a BullMQ + ioredis interaction leaves their blocking
-connection `reconnecting` forever. It was reproduced outside the stack and fixed with a
-per-worker fetch watchdog (`src/worker/fetchWatchdog.ts`); the story is in
-`docs/benchmarks.md`, Phase 5.
+The rehearsals before it found two real bugs, both in how Redis clients survive a
+Sentinel failover. Workers idle at the moment of the failover never fetched again
+(BullMQ's blocking connection stays `reconnecting`), and once the leaderboard's client
+ended for good while its healthcheck stayed green; `verify` passed anyway, because the
+events it missed beat nobody's best. Each was reproduced, then handled by restarting the
+affected process (a per-worker fetch watchdog; services exit when a Redis client dies),
+and `verify` gained a consumer-lag check so a dead consumer can't pass again. The story,
+with the numbers, is in `docs/benchmarks.md`, Phase 5.
 
 ```
-verify (submissions since 2026-12-13T09:12:25.444Z)
-✔ 663/663 submissions reached DONE or FAILED                   (0 lost or stuck; DONE 663)
+verify (submissions since 2026-12-13T12:29:49.909Z)
+✔ 661/661 submissions reached DONE or FAILED                   (0 lost or stuck; DONE 661)
 ✔ best scores match the recomputed maximum                     (0 mismatches)
 ✔ every DONE submission has exactly 1 event, every other none  (0 wrong; judged in the last 7 days)
-✔ Redis leaderboard matches the submissions table              (0 differences in 653 entries; waited 0.0 s)
+✔ Redis leaderboard matches the submissions table              (0 differences in 665 entries; waited 0.0 s)
+✔ Kafka consumers have applied every event                     (lag leaderboard=0 analytics=0; waited 0.0 s)
 ℹ 2 submissions were retried or taken over (max 2 claims) — 0 duplicate results
 PASS: all checks hold
 ```
