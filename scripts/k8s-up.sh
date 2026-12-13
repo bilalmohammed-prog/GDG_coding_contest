@@ -56,6 +56,9 @@ if [[ -n "$(docker compose ps -q worker 2>/dev/null)" ]]; then
   docker compose stop worker
 fi
 
+# Build from the working tree first: tagging the existing judge-app image would deploy
+# whatever was last built under a new version name.
+docker compose build worker
 docker tag judge-app "$IMAGE"
 k3d image import "$IMAGE" -c "$CLUSTER"
 # The version goes into the manifest (image tag and pod label, which the worker logs as
