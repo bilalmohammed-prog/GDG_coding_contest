@@ -55,9 +55,16 @@ Compose project `judge`, network `judge-net`. Container names are `judge-<servic
 | `connect-register` | `curlimages/curl:8.17.0` | none | One-shot: `PUT`s `infra/kafka-connect/judge-outbox.json` (idempotent), exits 0 |
 | `leaderboard` | `judge-app` | none (3001 inside, reached through `nginx` at `/leaderboard`) | Kafka consumer (group `leaderboard`) → `leaderboard:{problemId}` sorted sets; live page + WebSocket |
 | `analytics` | `judge-app` | none | Kafka consumer (group `analytics`): verdicts per problem, duplicate-event counter |
+| `postgres-exporter` | `quay.io/prometheuscommunity/postgres-exporter:v0.18.1` | none (9187 inside) | Postgres metrics for Prometheus, including the Debezium slot's WAL backlog |
+| `prometheus` | `prom/prometheus:v3.8.0` | `127.0.0.1:9090` → `9090` | Scrapes every container labelled `prometheus.scrape=true` (Docker service discovery, Docker socket read-only); alert rules in `infra/prometheus/alerts.yml` |
 
 Postgres and Redis are bound to `127.0.0.1` only. Nginx on 8080 listens on all interfaces.
 Every API response carries `X-Served-By: <container hostname>`.
+
+**Metrics** (Phase 5): every app service serves `GET /metrics` on judge-net only: `api`
+on 3000, `leaderboard` on 3001, `worker` / `reconciler` / `analytics` on `METRICS_PORT`
+(9100), Kafka Connect's JMX exporter on 9404. Nginx answers 404 for `/metrics`.
+Prometheus labels every series with `job` (service) and `replica` (container name).
 
 Startup order: postgres + redis-primary healthy → sentinels healthy, migrate exits 0 →
 api, worker, reconciler (the worker also waits for `judge-image`) → nginx once an api is healthy.
@@ -184,6 +191,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `LEADERBOARD_CHANNEL` | `leaderboard-updates` | | Redis pub/sub channel: consumers announce changed problems to every WebSocket server |
 | `LEADERBOARD_PUSH_INTERVAL_MS` | `250` | | At most one snapshot per problem per interval |
 | `WEB_DIR` | `web` | | Static pages (`leaderboard.html`) |
+| `METRICS_PORT` | `9100` | | `/metrics` port of the worker, reconciler and analytics consumer |
 
 Compose-only (picks the host ports):
 
@@ -194,6 +202,7 @@ Compose-only (picks the host ports):
 | `API_HOST_PORT` | `8080` | `8080` (Nginx) |
 | `KAFKA_HOST_PORT` | `9094` | `9094` (host listener, also advertised to host clients) |
 | `CONNECT_HOST_PORT` | `8083` | `8083` (Kafka Connect REST) |
+| `PROMETHEUS_HOST_PORT` | `9090` | `9090` (Prometheus UI and API) |
 | `DEBEZIUM_DB_PASSWORD` | `debezium` | must match the role's password in `migrations/0006_debezium.sql` |
 | `SCHEDULED_REBALANCE_MAX_DELAY_MS` | `0` in compose (Connect's own default 300000) | keep `0` with one Connect worker: otherwise the connector stays unassigned for 5 min after Kafka or Connect restarts |
 
@@ -213,7 +222,7 @@ this machine's native Postgres, not the stack's.
 
 ## Volumes, mounts, images
 
-- Named volumes: `judge_pgdata` (Postgres data, including the Debezium replication slot), `judge_redis-primary-data`, `judge_redis-replica-1-data`, `judge_redis-replica-2-data` (Redis AOF), `judge_kafka-data` (Kafka log, including Connect's offsets/config topics). Sentinels keep their rewritten config in an anonymous `/data` volume. `docker compose down -v` deletes all of them.
+- Named volumes: `judge_pgdata` (Postgres data, including the Debezium replication slot), `judge_redis-primary-data`, `judge_redis-replica-1-data`, `judge_redis-replica-2-data` (Redis AOF), `judge_kafka-data` (Kafka log, including Connect's offsets/config topics), `judge_prometheus-data` (7 days of metrics). Sentinels keep their rewritten config in an anonymous `/data` volume. `docker compose down -v` deletes all of them.
 - Worker mounts:
   - `/var/run/docker.sock`: starts sandbox containers on the host's Docker daemon. The worker runs as `root` to use it.
   - `/tmp/judge-jobs:/tmp/judge-jobs`: same path on both sides, because the host daemon resolves the sandbox's `-v` paths on the host. Created as root on first start. Each job's folder is deleted afterwards.

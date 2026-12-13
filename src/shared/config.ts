@@ -176,6 +176,11 @@ export function loadConfig(env: Env = process.env) {
     // At most one snapshot per problem per this many ms to each browser.
     leaderboardPushIntervalMs: int(env, 'LEADERBOARD_PUSH_INTERVAL_MS', 250),
 
+    // Observability (ARCHITECTURE.md §3.11). GET /metrics port of services without an
+    // HTTP server of their own (worker, reconciler, analytics). The API and the
+    // leaderboard serve /metrics on PORT / LEADERBOARD_PORT.
+    metricsPort: int(env, 'METRICS_PORT', 9100),
+
     // Relative paths resolve against the working directory (the repo root, or /app in the image).
     migrationsDir: str(env, 'MIGRATIONS_DIR', 'migrations'),
     // Static pages (web/leaderboard.html), served by the leaderboard service.

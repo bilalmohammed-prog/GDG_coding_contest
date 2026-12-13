@@ -267,25 +267,27 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 1. **Claim with a lease before judging.** The lease makes sure only one worker judges a submission at a time, and lets another worker take over if the holder dies:
 
    ```sql
-   create function claim_submission(p_id uuid, p_worker text, p_lease_seconds int)
+   create or replace function claim_submission(p_id uuid, p_worker text, p_lease_seconds int)
    returns text language plpgsql as $$
-   declare v_status text;
+   declare v_status text; v_lease timestamptz;
    begin
-     update submission_log
-        set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
-            lease_until = now() + make_interval(secs => p_lease_seconds), updated_at = now()
-      where id = p_id
-        and (status in ('PENDING', 'FAILED')
-             or (status = 'RUNNING' and lease_until < now()))
-     returning status into v_status;
-     if found then return 'CLAIMED'; end if;
+     select status, lease_until into v_status, v_lease
+       from submission_log where id = p_id for update;
+     if not found then return 'MISSING'; end if;
 
-     select status into v_status from submission_log where id = p_id;
-     return coalesce(v_status, 'MISSING');  -- 'DONE' → skip, 'RUNNING' → lease held
+     if v_status in ('PENDING', 'FAILED') or (v_status = 'RUNNING' and v_lease < now()) then
+       update submission_log
+          set status = 'RUNNING', attempts = attempts + 1, worker_id = p_worker,
+              lease_until = now() + make_interval(secs => p_lease_seconds), updated_at = now()
+        where id = p_id;
+       return case when v_status = 'RUNNING' then 'TAKEN_OVER' else 'CLAIMED' end;
+     end if;
+     return v_status;  -- 'DONE' → skip, 'RUNNING' → lease held
    end $$;
    ```
 
    - `CLAIMED` → judge it.
+   - `TAKEN_OVER` → judge it, like `CLAIMED`; the previous holder's lease had expired (it died, froze or was cut off). Reported separately so takeovers can be counted (`lease_takeovers_total`, migration `0007`).
    - `DONE` → another run already finished. Complete the BullMQ job without doing anything.
    - `RUNNING` (someone else's live lease) → `LeaseHeld`: the worker moves the job to BullMQ's delayed set until `lease_until` + 1 s. By then the holder has either finished (`DONE`) or its lease has expired (claimable). This uses no retry attempt: plain exponential backoff (5 + 10 + 20 + 40 = 75 s) would end before a 90 s lease and spend attempts meant for infrastructure errors, marking a healthy submission `FAILED`. Clock skew between a worker and Postgres only shifts when the retry happens; the claim itself decides with Postgres `now()`.
 

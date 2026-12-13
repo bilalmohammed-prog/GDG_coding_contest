@@ -1,0 +1,55 @@
+# Alerts from ARCHITECTURE.md §3.11. Prometheus evaluates them (Alerts page, and the
+# Grafana dashboard's alert list); no Alertmanager is deployed for the local demo.
+groups:
+  - name: judge
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.replica }} ({{ $labels.job }}) is not answering /metrics"
+
+      - alert: QueueGrowing
+        # Waiting jobs rising for 2 minutes straight: workers can't keep up.
+        expr: max(queue_jobs{state="waiting"}) > 50 and max(deriv(queue_jobs{state="waiting"}[2m])) > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Queue depth {{ $value }} and still growing"
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: max(queue_jobs{state="failed"}) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} job(s) in the BullMQ failed set (marked SYSTEM_ERROR)"
+
+      - alert: OldestPendingTooOld
+        expr: max(oldest_pending_age_seconds) > 300
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "A submission has been PENDING for {{ $value | humanizeDuration }}"
+
+      - alert: DebeziumLagHigh
+        expr: max(debezium_streaming_millisecondsbehindsource) > 30000
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Debezium is {{ $value | humanize }} ms behind Postgres"
+
+      - alert: ReplicationSlotWalLarge
+        # The slot holds WAL until Debezium confirms it; max_slot_wal_keep_size is 2 GB.
+        expr: max(pg_replication_slot_slot_current_wal_lsn - pg_replication_slot_slot_confirmed_flush_lsn) > 1e9
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Debezium slot is holding {{ $value | humanize1024 }}B of WAL"
+
+      - alert: TimeToVerdictP95High
+        expr: histogram_quantile(0.95, sum by (le) (rate(time_to_verdict_seconds_bucket[5m]))) > 60
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 time to verdict is {{ $value | humanizeDuration }}"

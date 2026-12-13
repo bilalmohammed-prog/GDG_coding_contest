@@ -17,8 +17,19 @@ RUN mkdir -p /opt/connect-plugins \
  && tar xzf /tmp/plugin.tar.gz -C /opt/connect-plugins \
  && rm /tmp/plugin.tar.gz
 
+# Prometheus JMX exporter agent (Phase 5): exposes Debezium's streaming metrics, notably
+# MilliSecondsBehindSource (commit-to-Debezium lag), on :9404/metrics. Pinned by SHA-256
+# (Maven Central's published SHA-1 also matches).
+ARG JMX_EXPORTER_VERSION=1.0.1
+ARG JMX_EXPORTER_SHA256=7d61f737fd661610ccc14aea79764faa1ea94a340cbc8f0029b3d2edea3d80c1
+RUN mkdir -p /opt/jmx \
+ && wget -q -O /opt/jmx/jmx_prometheus_javaagent.jar \
+    "https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/${JMX_EXPORTER_VERSION}/jmx_prometheus_javaagent-${JMX_EXPORTER_VERSION}.jar" \
+ && echo "${JMX_EXPORTER_SHA256}  /opt/jmx/jmx_prometheus_javaagent.jar" | sha256sum -c -
+COPY jmx-exporter.yml /opt/jmx/jmx-exporter.yml
+
 COPY --chmod=755 connect-entrypoint.sh /usr/local/bin/connect-entrypoint.sh
 USER appuser
 
-EXPOSE 8083
+EXPOSE 8083 9404
 ENTRYPOINT ["/usr/local/bin/connect-entrypoint.sh"]

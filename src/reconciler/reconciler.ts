@@ -13,10 +13,12 @@
 import { fileURLToPath } from 'node:url';
 import type { JobState } from 'bullmq';
 import pg from 'pg';
+import promClient from 'prom-client';
 import { config } from '../shared/config.js';
 import type { Config } from '../shared/config.js';
 import { createSubmissionQueue, enqueueSubmission } from '../shared/queue.js';
 import type { SubmissionQueue } from '../shared/queue.js';
+import { initMetrics, reconcilerMetrics, registry, startMetricsServer } from '../shared/metrics.js';
 import { describeRedis } from '../shared/redis.js';
 
 export type JobLookup = JobState | 'unknown';
@@ -91,12 +93,14 @@ export async function reconcileOnce(
           case 'add':
             await enqueueSubmission(queue, row.id);
             summary.added++;
+            reconcilerMetrics().requeues.inc({ reason: 'added' });
             console.log(`[reconciler] ${row.id} ${row.status} attempts=${row.attempts}: no job, re-queued`);
             break;
           case 'readd':
             await queue.remove(row.id);
             await enqueueSubmission(queue, row.id);
             summary.readded++;
+            reconcilerMetrics().requeues.inc({ reason: 'readded' });
             console.log(`[reconciler] ${row.id} ${row.status} attempts=${row.attempts}: job ${job}, removed and re-queued`);
             break;
           case 'fail': {
@@ -115,6 +119,7 @@ export async function reconcileOnce(
             // failed job stays in the DLQ.
             if (QUEUED_STATES.has(job)) await queue.remove(row.id);
             summary.failed++;
+            reconcilerMetrics().gaveUp.inc();
             console.error(`[reconciler] ALERT ${row.id} marked FAILED/SYSTEM_ERROR: ${reason}`);
             break;
           }
@@ -156,6 +161,54 @@ export async function cleanupOutbox(client: pg.Client | pg.Pool, cfg: Config = c
 }
 
 // ---------------------------------------------------------------------------
+// Gauges read at scrape time (ARCHITECTURE.md §3.11): Postgres and BullMQ state that
+// no single worker sees. Every reconciler replica reports the same values, so
+// dashboards take max() over replicas.
+
+/** Seconds since the oldest PENDING submission was saved (0 when none). */
+export async function oldestPendingAgeSeconds(pool: pg.Pool): Promise<number> {
+  const { rows } = await pool.query<{ age: number | null }>(
+    `SELECT extract(epoch FROM now() - min(created_at))::float8 AS age FROM submission_log WHERE status = 'PENDING'`,
+  );
+  return rows[0]?.age ?? 0;
+}
+
+function registerStateGauges(queue: SubmissionQueue, pool: pg.Pool): void {
+  new promClient.Gauge({
+    name: 'oldest_pending_age_seconds',
+    help: 'Age of the oldest PENDING submission (0 when none): grows when nothing picks work up',
+    registers: [registry],
+    async collect() {
+      this.set(await oldestPendingAgeSeconds(pool));
+    },
+  });
+  new promClient.Gauge({
+    name: 'submissions_by_status',
+    help: 'submission_log rows by status',
+    labelNames: ['status'] as const,
+    registers: [registry],
+    async collect() {
+      const { rows } = await pool.query<{ status: string; n: number }>(
+        'SELECT status, count(*)::int AS n FROM submission_log GROUP BY status',
+      );
+      this.reset();
+      for (const r of rows) this.set({ status: r.status }, r.n);
+    },
+  });
+  // queue_jobs{state="waiting"} is the queue depth; state="failed" is the DLQ.
+  new promClient.Gauge({
+    name: 'queue_jobs',
+    help: 'BullMQ jobs by state (waiting = queue depth, failed = dead-letter queue)',
+    labelNames: ['state'] as const,
+    registers: [registry],
+    async collect() {
+      const counts = await queue.getJobCounts('waiting', 'prioritized', 'active', 'delayed', 'failed');
+      for (const [state, n] of Object.entries(counts)) this.set({ state }, n);
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Service loop
 
 async function connect(): Promise<pg.Client> {
@@ -168,6 +221,12 @@ async function connect(): Promise<pg.Client> {
 
 async function main(): Promise<void> {
   const queue = createSubmissionQueue();
+  initMetrics('reconciler');
+  // Scrapes use their own small pool, never the lock connection.
+  const statePool = new pg.Pool({ connectionString: config.databaseUrl, max: 2 });
+  statePool.on('error', (err) => console.error(`[reconciler] metrics db error: ${err.message}`));
+  registerStateGauges(queue, statePool);
+  const metricsServer = startMetricsServer(config.metricsPort);
   let client: pg.Client | null = null;
   let stopping = false;
   let wake: (() => void) | null = null;
@@ -194,10 +253,12 @@ async function main(): Promise<void> {
       client ??= await connect();
       if (Date.now() >= nextCleanup) {
         const deleted = await cleanupOutbox(client);
+        reconcilerMetrics().outboxDeleted.inc(deleted);
         nextCleanup = Date.now() + config.outboxCleanupIntervalSeconds * 1000;
         console.log(`[reconciler] outbox cleanup: deleted ${deleted} event(s) older than ${config.outboxRetentionDays} days`);
       }
       const s = await reconcileOnce(client, queue);
+      reconcilerMetrics().passes.inc({ result: s.locked ? 'locked' : 'skipped' });
       if (!s.locked) {
         console.log('[reconciler] another reconciler holds the lock, skipping this pass');
       } else if (s.stale > 0) {
@@ -207,6 +268,7 @@ async function main(): Promise<void> {
         );
       }
     } catch (err) {
+      reconcilerMetrics().passes.inc({ result: 'error' });
       console.error(`[reconciler] pass failed: ${(err as Error).message}`);
       // The connection (and with it the lock) may be gone: start fresh next time.
       await client?.end().catch(() => undefined);
@@ -220,7 +282,9 @@ async function main(): Promise<void> {
     wake = null;
   }
 
+  metricsServer.close();
   await queue.close();
+  await statePool.end().catch(() => undefined);
   await client?.end().catch(() => undefined);
   process.exit(0);
 }

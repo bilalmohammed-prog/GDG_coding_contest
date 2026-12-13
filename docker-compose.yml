@@ -131,6 +131,7 @@ services:
   api:
     <<: *app
     command: [node, dist/src/api/server.js]
+    labels: { prometheus.scrape: "true", prometheus.port: "3000" }
     environment:
       <<: *app-env
       PORT: "3000"
@@ -180,6 +181,7 @@ services:
   worker:
     <<: *app
     command: [node, dist/src/worker/worker.js]
+    labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     # Root to use the host Docker socket (its group id differs per machine).
     user: root
     environment:
@@ -214,6 +216,7 @@ services:
   reconciler:
     <<: *app
     command: [node, dist/src/reconciler/reconciler.js]
+    labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     environment:
       <<: *app-env
       RECONCILER_INTERVAL_SECONDS: ${RECONCILER_INTERVAL_SECONDS:-30}
@@ -291,6 +294,8 @@ services:
     # Kafka Connect 4.3.2 + the Debezium Postgres plugin (infra/kafka-connect/Dockerfile).
     build: ./infra/kafka-connect
     image: judge-kafka-connect
+    # JMX exporter agent: Debezium lag (MilliSecondsBehindSource) for Prometheus.
+    labels: { prometheus.scrape: "true", prometheus.port: "9404" }
     environment:
       BOOTSTRAP_SERVERS: kafka:9092
       GROUP_ID: judge-connect
@@ -337,6 +342,7 @@ services:
   leaderboard:
     <<: *app
     command: [node, dist/src/leaderboard/consumer.js]
+    labels: { prometheus.scrape: "true", prometheus.port: "3001" }
     environment:
       <<: *app-env
       KAFKA_BROKERS: kafka:9092
@@ -357,6 +363,7 @@ services:
   analytics:
     <<: *app
     command: [node, dist/src/analytics/consumer.js]
+    labels: { prometheus.scrape: "true", prometheus.port: "9100" }
     environment:
       <<: *app-env
       KAFKA_BROKERS: kafka:9092
@@ -365,6 +372,40 @@ services:
       sentinel-1: { condition: service_healthy }
       sentinel-2: { condition: service_healthy }
       sentinel-3: { condition: service_healthy }
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Observability (ARCHITECTURE.md §3.11). Off every path: if any of this is down,
+  # nothing else notices.
+
+  # Postgres metrics, notably the Debezium replication slot's WAL backlog
+  # (pg_replication_slot_slot_current_wal_lsn - …_confirmed_flush_lsn).
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.18.1
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:postgres@postgres:5432/judge?sslmode=disable
+    labels: { prometheus.scrape: "true", prometheus.port: "9187" }
+    networks: [judge-net]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Finds every replica through Docker service discovery (infra/prometheus/prometheus.yml),
+  # so it needs the Docker socket, read-only, and root to open it (its group id differs
+  # per machine).
+  prometheus:
+    image: prom/prometheus:v3.8.0
+    user: root
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"]
+    networks: [judge-net]
     restart: unless-stopped
 
 networks:
@@ -377,3 +418,4 @@ volumes:
   redis-replica-1-data:
   redis-replica-2-data:
   kafka-data:
+  prometheus-data:

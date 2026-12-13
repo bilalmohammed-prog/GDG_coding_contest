@@ -5,6 +5,7 @@
 //   WS  /leaderboard/ws?problem=…    snapshot on connect, then a fresh snapshot after
 //                                    each change (at most one per push interval)
 //   GET /healthz
+//   GET /metrics                     Prometheus (service port only; Nginx doesn't route it)
 //
 // Changes arrive over Redis pub/sub, not from this process's consumer: with several
 // replicas each consumer owns only some partitions, so every server must hear about
@@ -16,6 +17,7 @@ import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type { Config } from '../shared/config.js';
+import { metricsText } from '../shared/metrics.js';
 import { createRedis } from '../shared/redis.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
 import { topN } from './store.js';
@@ -46,6 +48,10 @@ export async function startLeaderboardServer(cfg: Config): Promise<LeaderboardSe
     void (async () => {
       try {
         if (url.pathname === '/healthz') return send(200, 'application/json', '{"ok":true}');
+        if (url.pathname === '/metrics') {
+          const { contentType, body } = await metricsText();
+          return send(200, contentType, body);
+        }
         if (url.pathname === '/leaderboard' || url.pathname === '/leaderboard/') {
           return send(200, 'text/html; charset=utf-8', await readFile(page, 'utf8'));
         }

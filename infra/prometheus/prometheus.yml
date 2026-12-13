@@ -1,0 +1,45 @@
+# Prometheus (ARCHITECTURE.md §3.11). Targets come from Docker service discovery, so
+# replicas added with `--scale api=N --scale worker=N` are scraped within one refresh,
+# with no config change. A container is scraped when it carries the compose labels
+#   prometheus.scrape: "true"
+#   prometheus.port:   "<port of its /metrics>"
+# Every series gets `job` (compose service) and `replica` (container name, e.g.
+# judge-worker-2) labels.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
+  - job_name: judge
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        filters:
+          - name: label
+            values: [com.docker.compose.project=judge]
+          - name: label
+            values: [prometheus.scrape=true]
+    relabel_configs:
+      # One target per container on judge-net, at <container ip>:<prometheus.port>.
+      # (Images that EXPOSE several ports yield one target per port; after this rewrite
+      # they have identical labels and Prometheus scrapes them once.)
+      - source_labels: [__meta_docker_network_name]
+        regex: judge-net
+        action: keep
+      - source_labels: [__meta_docker_network_ip, __meta_docker_container_label_prometheus_port]
+        separator: ':'
+        target_label: __address__
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label: job
+      - source_labels: [__meta_docker_container_name]
+        regex: '/?(.*)'
+        target_label: replica
+      - source_labels: [replica]
+        target_label: instance

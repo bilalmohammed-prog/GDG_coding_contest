@@ -21,6 +21,7 @@ import { config } from '../shared/config.js';
 import type { Config } from '../shared/config.js';
 import { createKafka, parseJudgedEvent } from '../shared/kafka.js';
 import type { JudgedEvent } from '../shared/kafka.js';
+import { eventMetrics, initMetrics, startMetricsServer } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 
 const SCRIPT = readFileSync(new URL('./countEvent.lua', import.meta.url), 'utf8');
@@ -68,6 +69,14 @@ export async function startAnalytics(redis: CountingRedis, cfg: Config = config)
       if (!isRunning() || isStale()) return;
       const events = batch.messages.map((m) => parseJudgedEvent(m.value)).filter((e): e is JudgedEvent => e !== null);
       const { counted, duplicates } = await countEvents(redis, events);
+      const metrics = eventMetrics();
+      metrics.events.inc({ group: cfg.analyticsGroup, result: 'counted' }, counted);
+      metrics.events.inc({ group: cfg.analyticsGroup, result: 'duplicate' }, duplicates);
+      const now = Date.now();
+      for (const e of events) {
+        const judgedAt = Date.parse(e.judgedAt);
+        if (Number.isFinite(judgedAt)) metrics.commitToApply.observe({ group: cfg.analyticsGroup }, (now - judgedAt) / 1000);
+      }
       if (duplicates > 0) {
         console.log(`[analytics] partition ${batch.partition}: ${counted} counted, ${duplicates} duplicate event(s) absorbed`);
       }
@@ -81,6 +90,8 @@ export async function startAnalytics(redis: CountingRedis, cfg: Config = config)
 }
 
 async function main(): Promise<void> {
+  initMetrics('analytics');
+  const metricsServer = startMetricsServer(config.metricsPort);
   const redis = withCountScript(createRedis('command'));
   console.log(`[analytics] consuming ${config.kafkaTopic} as group ${config.analyticsGroup}; redis: ${describeRedis()}`);
   let consumer: Consumer | null = null;
@@ -101,6 +112,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     console.log(`[analytics] ${signal} received, stopping`);
     await consumer?.disconnect().catch(() => undefined);
+    metricsServer.close();
     redis.disconnect();
     process.exit(0);
   };

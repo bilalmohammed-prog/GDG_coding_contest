@@ -6,9 +6,13 @@ import type { NextFunction, Request, Response } from 'express';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import { createSubmissionQueue, enqueueSubmission } from '../shared/queue.js';
+import { apiMetrics, initMetrics, metricsText } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { createRateLimiter, loadRateLimitScript } from './rateLimit.js';
 import { PROBLEM_REGISTRY } from '../problems/index.js';
+
+initMetrics('api');
+const metrics = apiMetrics();
 
 export const app = express();
 const queue = createSubmissionQueue();
@@ -21,6 +25,7 @@ const rateLimit = createRateLimiter({
   redis: limiterRedis,
   waitingCount: () => queue.getWaitingCount(),
   cfg: config,
+  onReject: (layer) => metrics.rejections.inc({ layer }),
 });
 
 if (config.faultSkipEnqueue > 0) {
@@ -43,8 +48,17 @@ async function enqueueWithTimeout(submissionId: string): Promise<void> {
 // Which replica answered, for the load test's per-replica summary and the demo.
 const SERVED_BY = os.hostname();
 app.set('trust proxy', config.trustProxy);
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.set('X-Served-By', SERVED_BY);
+  // Per-route request count and latency. The route pattern (not the URL) keeps the
+  // label set small: /api/submission/:id, not one series per submission.
+  const end = metrics.requestDuration.startTimer();
+  res.on('finish', () => {
+    const route = (req.route as { path?: string } | undefined)?.path ?? 'unmatched';
+    if (route === '/metrics') return;
+    end({ method: req.method, route });
+    metrics.requests.inc({ method: req.method, route, status: String(res.statusCode) });
+  });
   next();
 });
 app.use(express.json({ limit: '64kb' }));
@@ -118,6 +132,7 @@ app.post('/api/submit', rateLimit, async (req, res) => {
     try {
       await enqueueWithTimeout(submissionId);
     } catch (err) {
+      metrics.enqueueFailures.inc();
       console.error(`[api] enqueue failed for ${submissionId} (row saved):`, (err as Error).message);
     }
   }
@@ -150,6 +165,11 @@ app.get('/api/submission/:id', async (req, res) => {
     console.error('[api] status lookup failed:', (err as Error).message);
     return res.status(503).json({ error: 'Storage unavailable' });
   }
+});
+
+app.get('/metrics', async (_req, res) => {
+  const { contentType, body } = await metricsText();
+  res.type(contentType).send(body);
 });
 
 // Liveness probe for the compose healthcheck.

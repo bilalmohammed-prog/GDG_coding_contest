@@ -12,6 +12,7 @@ import { config } from '../shared/config.js';
 import type { Config } from '../shared/config.js';
 import { createKafka, parseJudgedEvent } from '../shared/kafka.js';
 import type { JudgedEvent } from '../shared/kafka.js';
+import { eventMetrics, initMetrics } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { applyEvents, entryFor } from './store.js';
 import { startLeaderboardServer } from './ws.js';
@@ -25,15 +26,26 @@ export async function handleBatch(
   cfg: Config = config,
 ): Promise<void> {
   if (!isRunning() || isStale()) return;
+  const metrics = eventMetrics();
+  const group = cfg.leaderboardGroup;
   const events: JudgedEvent[] = [];
   for (const message of batch.messages) {
     const event = parseJudgedEvent(message.value);
     if (event) events.push(event);
-    else console.error(`[leaderboard] ${batch.topic}/${batch.partition}@${message.offset}: not a judged event, skipped`);
+    else {
+      metrics.events.inc({ group, result: 'invalid' });
+      console.error(`[leaderboard] ${batch.topic}/${batch.partition}@${message.offset}: not a judged event, skipped`);
+    }
   }
 
   // Throws on a Redis error: offsets stay unresolved and kafkajs retries the batch.
   const touched = await applyEvents(redis, events);
+  const now = Date.now();
+  for (const e of events) {
+    metrics.events.inc({ group, result: 'applied' });
+    const judgedAt = Date.parse(e.judgedAt);
+    if (Number.isFinite(judgedAt)) metrics.commitToApply.observe({ group }, (now - judgedAt) / 1000);
+  }
   if (touched.size > 0) {
     const update: UpdateMessage = {
       problems: [...touched],
@@ -63,6 +75,7 @@ export async function startConsumer(redis: Redis, cfg: Config = config): Promise
 }
 
 async function main(): Promise<void> {
+  initMetrics('leaderboard');
   const redis = createRedis('command');
   const server = await startLeaderboardServer(config);
   console.log(

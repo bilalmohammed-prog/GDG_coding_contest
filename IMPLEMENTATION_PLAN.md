@@ -291,13 +291,13 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - [ ] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue).
 
 **5.1 Metrics**
-- [ ] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
+- [x] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
   - lease takeovers
   - duplicate commits
   - reconciler re-queues
   - oldest PENDING age
-- [ ] Debezium lag via Kafka Connect's JMX metrics (JMX exporter), and replication-slot size via `postgres_exporter`.
-- [ ] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
+- [x] Debezium lag via Kafka Connect's JMX metrics (JMX exporter), and replication-slot size via `postgres_exporter`.
+- [x] `infra/prometheus/`: scrape config (Docker service discovery, so scaled replicas are found automatically) and `alerts.yml`.
 
 **5.2 Dashboards, tracing, logs**
 - [ ] Grafana provisioned with the "Judge — Distributed Demo" dashboard (`DEMO.md` §A.2 panels).

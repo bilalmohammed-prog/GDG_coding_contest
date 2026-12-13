@@ -70,7 +70,8 @@ describe('claim_submission', () => {
     expect(await claim(id, 'w1', 1)).toBe('CLAIMED');
     expect(await claim(id, 'w2')).toBe('RUNNING');
     await new Promise((r) => setTimeout(r, 1_200));
-    expect(await claim(id, 'w2')).toBe('CLAIMED');
+    // A takeover is reported as such (lease_takeovers_total, migration 0007).
+    expect(await claim(id, 'w2')).toBe('TAKEN_OVER');
     expect(await row(id)).toMatchObject({ status: 'RUNNING', attempts: 2, worker_id: 'w2' });
   });
 

@@ -28,4 +28,7 @@ producer.acks=all
 producer.enable.idempotence=true
 EOF
 
+# JMX exporter agent: Debezium and Connect metrics on :9404/metrics (Prometheus).
+export KAFKA_OPTS="-javaagent:/opt/jmx/jmx_prometheus_javaagent.jar=${JMX_EXPORTER_PORT:-9404}:/opt/jmx/jmx-exporter.yml ${KAFKA_OPTS:-}"
+
 exec /opt/kafka/bin/connect-distributed.sh "$PROPS"

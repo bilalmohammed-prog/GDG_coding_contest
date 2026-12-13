@@ -108,6 +108,8 @@ export type RateLimitDeps = {
     | 'rateLimitTimeoutMs' | 'queueMaxWaiting' | 'queueDepthCacheMs' | 'queueDepthStaleMs'
     | 'backpressureRetryAfterSeconds'>;
   now?: () => number;
+  // Called once per refused request (metrics): 'ip' / 'user' for 429, 'backpressure' for 503.
+  onReject?: (layer: 'ip' | 'user' | 'backpressure') => void;
 };
 
 type Layer = { name: 'ip' | 'user'; key: string; spec: BucketSpec };
@@ -125,6 +127,7 @@ export function createRateLimiter(deps: RateLimitDeps) {
     if (cfg.queueMaxWaiting > 0) {
       const waiting = await depth.get();
       if (waiting === null || waiting >= cfg.queueMaxWaiting) {
+        deps.onReject?.('backpressure');
         res.set('Retry-After', String(cfg.backpressureRetryAfterSeconds));
         res.status(503).json({
           error: waiting === null ? 'Queue state unknown, retry later' : 'Too many submissions waiting, retry later',
@@ -155,6 +158,7 @@ export function createRateLimiter(deps: RateLimitDeps) {
       }
       remaining = Math.min(remaining ?? Infinity, result.remaining);
       if (!result.allowed) {
+        deps.onReject?.(layer.name);
         res.set('Retry-After', String(Math.max(1, Math.ceil(result.retryAfterMs / 1000))));
         res.set('X-RateLimit-Remaining', '0');
         res.status(429).json({ error: `Rate limit exceeded (${layer.name}), retry later` });
