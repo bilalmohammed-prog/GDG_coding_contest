@@ -80,7 +80,7 @@ run scripts/rate-limit-burst.sh 20
 step "Drain: wait for the load test and the queue"
 wait "$load_pid" || log "load test exited non-zero (see $load_log)"
 trap - EXIT
-tail -n 25 "$load_log" | sed 's/^/    /'
+sed -n '/TIME TO VERDICT/,/^Errors/p' "$load_log" | sed 's/^/    /'
 for _ in $(seq 300); do
   left=$(sql "SELECT count(*) FROM submission_log WHERE created_at >= '$started' AND status NOT IN ('DONE', 'FAILED')")
   [ "$left" -eq 0 ] && break
@@ -95,7 +95,7 @@ verdict=$?
 set -e
 
 step "Summary (total $(since "$t_run")s; full log: $logfile)"
-grep -hE 'scaling workers|RECOVERED|while frozen|zombie commits|RESULT:|FAILOVER|judged while it was down|CAUGHT UP|accepted:|STEP FAILED' "$logfile" \
+grep -hE 'scaling workers|RECOVERED|while frozen|zombie commits|RESULT:|FAILOVER|ALL WORKERS JUDGING|STUCK:|fetch watchdog restarted|judged while it was down|CAUGHT UP|accepted:|STEP FAILED' "$logfile" \
   | grep -v grep | sed 's/^/    /' || true
 grep -hE '^(✔|✘|ℹ|PASS|FAIL)' "$logfile" | sed 's/^/    /' || true
 exit "$verdict"

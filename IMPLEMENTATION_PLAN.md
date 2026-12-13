@@ -307,12 +307,12 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - [x] `pino` structured logs with `submissionId`, `workerId`, `attempt` on every line. Replace the `console.log` calls.
 
 **5.3 Demo tooling**
-- [ ] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.
-- [ ] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
-- [ ] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
-- [ ] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
+- [x] Demo-mode env file (`.env.demo`) with the short timings from `DEMO.md` §A.3.
+- [x] `scripts/chaos/`: one script per `DEMO.md` Part C step, plus `run-all.sh`.
+- [x] `scripts/verify.ts` final: all five checks with the pass/fail output from `DEMO.md` Part D; `npm run verify`.
+- [x] `scripts/reset.ts`: truncate tables and clear Redis keys between runs.
 
-- [ ] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.)
+- [x] Container names in `DEMO.md` (`judge-redis-primary`, `judge-worker-2`) don't match Compose's `judge-<service>-<n>`, and the primary moves after every failover. Use `scripts/chaos/*.sh` (they look the target up) or fix the names. (Noted in Phase 2.) Done: `DEMO.md` now calls the scripts only.
 
 ### Exit criteria
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.

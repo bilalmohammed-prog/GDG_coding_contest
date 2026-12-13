@@ -169,9 +169,9 @@ scripts/chaos/pause-worker.sh 3    # freeze worker #3 mid-job for lease + 10 s (
 scripts/chaos/kill-redis-primary.sh 10    # asks Sentinel for the current primary, kills it
 ```
 
-**Show:** the Sentinel terminal prints `+switch-master` within a few seconds (the script prints the time). Queue depth stalls briefly in Grafana, then keeps moving.
+**Show:** the Sentinel terminal prints `+switch-master` within a few seconds (the script prints the time). Queue depth stalls briefly in Grafana, then keeps moving. The script then waits until every worker claims new jobs (`ALL WORKERS JUDGING again …`) and names any worker its fetch watchdog restarted.
 
-**Say:** "Sentinel promoted a replica and the workers reconnected. Replication is asynchronous, so the last second of jobs may be lost. The reconciler finds those rows still `PENDING` in Postgres and re-queues them."
+**Say:** "Sentinel promoted a replica and the workers reconnected. Replication is asynchronous, so the last second of jobs may be lost. The reconciler finds those rows still `PENDING` in Postgres and re-queues them. The first rehearsal found that a worker idle at the moment of the failover can keep a dead connection and never fetch again (a BullMQ/ioredis interaction), so each worker now watches for 'jobs waiting, I take none' and restarts itself."
 
 ### Step 6 — Kafka goes down; judging doesn't care (1.5 min)
 
@@ -283,16 +283,16 @@ PASS: all checks hold
   - the Grafana dashboard during Step 2
   - the Jaeger trace of one submission
   - the verification output
-- **Numbers to note down for the resume:**
+- **Numbers to note down for the resume** (rehearsal 2, 2026-12-13; details in `docs/benchmarks.md` Phase 5):
 
   | Measurement | Value |
   |---|---|
-  | Throughput, 1 worker → 4 workers (submissions/min) | |
-  | p95 time to verdict under load | |
-  | Recovery time after a worker crash (demo lease) | |
-  | Redis failover time (`+switch-master`) | |
-  | Leaderboard catch-up time after the Kafka outage | |
-  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 |
+  | Throughput, 1 worker → 4 workers (submissions/min) | 211 → 291–300 (Phase 3; the laptop's CPU is the limit past 2 workers) |
+  | p95 time to verdict under load | 66.8 s through the full chaos run (p50 3.8 s) |
+  | Recovery time after a worker crash (demo lease) | 38.0 s (lease 30 s) |
+  | Redis failover time (`+switch-master`) | 6.3 s |
+  | Leaderboard catch-up time after the Kafka outage | 11.0 s after a 60 s outage (64 judged meanwhile) |
+  | Submissions lost / mismatched scores across all chaos steps | 0 / 0 (663 submissions, `verify` PASS) |
 
 ---
 
@@ -314,8 +314,8 @@ The design needs no changes: workers only need network access to Redis and Postg
 
 ## Rehearsal checklist
 
-- [ ] Full run-through end to end at least twice, timed (target ≤ 8 min).
+- [x] Full run-through end to end at least twice, timed (target ≤ 8 min). Rehearsal 1: 21 min (found the Redis-failover worker wedge); rehearsal 2: 6.8 min.
 - [ ] Each chaos step recovers within the time you say out loud.
-- [ ] `npm run verify` passes after a full chaos run.
+- [x] `npm run verify` passes after a full chaos run.
 - [ ] A fallback recording is ready in case the live demo misbehaves.
 - [ ] Data is reset and containers are healthy right before you present.

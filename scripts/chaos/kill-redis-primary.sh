@@ -18,6 +18,11 @@ primary() { docker compose exec -T sentinel-1 redis-cli -p 26379 sentinel get-ma
 
 old=$(primary)
 cid=$(docker compose ps -q "$old")
+workers=$(docker compose ps -q worker)
+lease=$(container_env "$(echo "$workers" | head -1)" LEASE_SECONDS); lease=${lease:-90}
+ctimeout=$(container_env "$(echo "$workers" | head -1)" CONTAINER_TIMEOUT_SECONDS); ctimeout=${ctimeout:-30}
+declare -A restarts_before
+for w in $workers; do restarts_before[$w]=$(docker inspect -f '{{.RestartCount}}' "$w"); done
 [ -n "$cid" ] || { log "primary '$old' is not a compose service"; exit 1; }
 
 t0=$(now)
@@ -43,3 +48,40 @@ for _ in $(seq 30); do
   sleep 1
 done
 log "restarted $old: ${role:-unknown role} (expected role:slave, replica of $new)"
+
+# Every worker must claim new jobs again. A worker parked in BZPOPMIN during the failover
+# can lose its blocking connection for good (BullMQ + ioredis Sentinel); its fetch
+# watchdog then restarts it (src/worker/fetchWatchdog.ts, FETCH_STALL_SECONDS).
+# Needs a load test running, so there are jobs to take.
+pending="$workers"
+while [ -n "$pending" ]; do
+  still=""
+  for w in $pending; do
+    # Claimed after the kill: a RUNNING lease that started after it, or a verdict
+    # committed later than any job running at the kill could take. (A job started
+    # before the kill and finished after says nothing about fetching.)
+    n=$(sql "SELECT count(*) FROM submission_log WHERE worker_id LIKE '${w:0:12}:%' AND (
+               (status = 'RUNNING' AND lease_until - interval '$lease seconds' > '$started')
+            OR (status = 'DONE' AND updated_at > timestamptz '$started' + interval '$((ctimeout + 5)) seconds'))")
+    if [ "$n" -eq 0 ]; then still="$still $w"; fi
+  done
+  pending=$(echo $still)
+  [ -z "$pending" ] && break
+  if awk -v e="$(since "$t0")" 'BEGIN { exit !(e > 120) }'; then break; fi
+  sleep 1
+done
+restarted=""
+for w in $workers; do
+  r=$(docker inspect -f '{{.RestartCount}}' "$w")
+  if [ "$r" -gt "${restarts_before[$w]}" ]; then
+    restarted="$restarted $(docker inspect -f '{{.Name}}' "$w" | sed 's#^/##')"
+  fi
+done
+if [ -n "$restarted" ]; then
+  log "fetch watchdog restarted:$restarted (blocking connection wedged by the failover)"
+fi
+if [ -z "$pending" ]; then
+  log "ALL WORKERS JUDGING again $(since "$t0")s after the kill"
+else
+  log "STUCK: these workers claimed nothing since the kill:$(for w in $pending; do printf ' %s' "$(docker inspect -f '{{.Name}}' "$w" | sed 's#^/##')"; done)"
+fi

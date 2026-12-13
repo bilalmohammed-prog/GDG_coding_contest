@@ -490,11 +490,57 @@ Postgres from Phases 1–3; both consumer groups reached lag 0 and the leaderboa
 
 ## Phase 5 — Full demo run
 
+`npm run demo` (`scripts/chaos/run-all.sh`) on 2026-12-13: Steps 1–7 of `DEMO.md` under a
+steady 2 submits/s for 330 s, then `verify`. Stack: Nginx, 3 APIs, 4 workers × 2
+sandboxes (8 physical cores), demo timings from `.env.demo` (lease 30 s, container
+timeout 10 s, reconciler every 5 s). Data kept from earlier phases; `verify --since`
+checks only this run. Log: `tmp/rehearsal-2.log` (not committed).
+
 | Metric | Value |
 |---|---|
-| Submissions in the run | |
-| Lost / mismatched scores | |
-| Duplicate runs absorbed | |
-| Worker-crash recovery time (demo lease) | |
-| Redis failover time | |
-| Leaderboard catch-up after Kafka outage | |
+| Whole rehearsal (Parts C + D) | **407 s (6.8 min)**, target ≤ 8 min |
+| Submissions in the run | **663** (660 load + 3 from Step 7), all judged, `verify` **PASS** |
+| Lost / mismatched scores | **0 / 0**; 0 wrong event counts; leaderboard 0 differences in 653 entries |
+| Retried or taken over / duplicate results | 2 (max 2 claims) / **0** |
+| Time to verdict (Postgres `created_at` → `DONE`, through all the chaos) | p50 **3.8 s**, p95 **66.8 s**, p99 74.9 s, max 77.0 s |
+| Step 2: 4 → 1 worker for 40 s | backlog 0 → 55 waiting; back to 4 workers, drained in ~20 s |
+| Step 3: worker SIGKILLed mid-judge (demo lease 30 s) | its submission terminal **38.0 s** after the kill |
+| Step 4: worker frozen past its lease | frozen 74.5 s; **1/1** held submissions taken over (`TAKEN_OVER`); after the unpause the zombie's commit was **refused** (`commit_result` false); 1 event each |
+| Step 5: Redis primary SIGKILLed | Sentinel promoted a replica in **6.3 s**; 1 of 4 workers wedged (below), restarted by its fetch watchdog, judging again 68 s after the kill |
+| Step 6: Kafka stopped 60 s | **64** submissions judged while it was down; consumers **caught up 11.0 s** after Kafka started; slot held 69 kB |
+| Step 7: 20 submits from one user | 3 accepted, 17 rejected, over 3 API replicas |
+| Trace of one submission (Jaeger, checked in 5.2 on the same code) | one trace, 23 spans: api → worker (claim, sandbox, commit) → Debezium hop (reconstructed) → leaderboard + analytics |
+
+The load test's own "time to verdict" (p50 165 s) is not used: in rate mode it starts
+polling only after the last submit, so it measures its own polling delay.
+
+Throughput against worker count is the Phase 3 table ("Scaling: 1 → 2 → 4 workers"):
+**211.0 → 282.4 → 291.0 / 300.3 verdicts/min**, flattening because the laptop's CPU is
+the limit. The demo's 2 submits/s (120/min) is below capacity on purpose, so every step's
+recovery is visible on its own.
+
+### Rehearsal 1: what it found (same day, same load)
+
+`verify` passed (662/662, 0 mismatches), but the run took **1,276 s**: Steps 1–7 were done
+at 344 s and the drain took 930 s more. After Step 5's Redis failover only one worker
+kept judging, at ~10 verdicts/min, while up to 170 jobs waited (`judge_active_jobs` summed
+to 1.2 of 8 slots on average). Cause, reproduced outside the stack with 4 bare BullMQ
+workers: when the primary fails over while a worker is idle in `BZPOPMIN`, BullMQ's
+blocking-command watchdog disconnects that connection during ioredis's Sentinel lookup
+of the new primary, and ioredis stays in `reconnecting` for good (BullMQ 6.3.1, ioredis
+6.0.0). 80 jobs added afterwards sat in `waiting` for a minute with all 4 blocking
+connections `reconnecting`; the same failover with busy workers recovered every time.
+
+Fix: a **fetch watchdog** in each worker (`src/worker/fetchWatchdog.ts`): free slot + jobs
+waiting + no job started for `FETCH_STALL_SECONDS` (30 s) → close and exit; Docker
+restarts it. In rehearsal 2 it tripped once (worker-4: 26 waiting, 0 active, idle 41 s),
+and every other number above is from that run. The forced exit then waited 25 s for a
+`close()` that couldn't finish; with no job running it now waits 5 s (not yet measured
+in a full run).
+
+Rehearsal 1 also showed two script faults, both fixed: Step 4 paused the worker for 40 s,
+shorter than BullMQ's stall detection (job lock 30 s + stall check every 30 s), so no
+takeover happened; it now stays paused until the takeover. And `LOG_LEVEL=warn`, set by
+the chaos scripts for host tools, leaked into workers recreated by `docker compose up
+--scale`, hiding the zombie's info-level "duplicate run" line; compose now reads
+`SERVICE_LOG_LEVEL`.

@@ -175,6 +175,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `NODE_PHYSICAL_CORES` | `0` (detect) | `${NODE_PHYSICAL_CORES:-0}` | Physical cores for that check; 0 reads `/proc/cpuinfo` |
 | `ALLOW_CPU_OVERSUBSCRIPTION` | `0` | `${ALLOW_CPU_OVERSUBSCRIPTION:-0}` | **Benchmarks only.** Start even with more sandboxes than physical cores (warns). Needed to repeat the Phase 0–3 runs at 10 per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
+| `FETCH_STALL_SECONDS` | `30` | | Fetch watchdog: a worker with a free slot that starts no job for this long while jobs wait exits, and Docker restarts it (Redis-failover wedge, `src/worker/fetchWatchdog.ts`). `0` turns it off |
 | `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
@@ -196,7 +197,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `METRICS_PORT` | `9100` | | `/metrics` port of the worker, reconciler and analytics consumer |
 | `OTEL_SERVICE_NAME` | `judge` | one per service (`api`, `worker`, …) | Service name on logs and traces |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty (tracing off) | `http://jaeger:4318` | Trace collector. Services load `dist/src/shared/otel.js` with `node --import`; empty turns tracing off |
-| `LOG_LEVEL` | `info` (`warn` under vitest) | `${LOG_LEVEL:-info}` | pino level |
+| `LOG_LEVEL` | `info` (`warn` under vitest and the chaos scripts) | `${SERVICE_LOG_LEVEL:-info}` | pino level. Compose reads `SERVICE_LOG_LEVEL`, so a host tool's `LOG_LEVEL` never leaks into recreated containers |
 
 Compose-only (picks the host ports):
 

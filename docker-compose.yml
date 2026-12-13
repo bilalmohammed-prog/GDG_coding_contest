@@ -15,7 +15,9 @@ x-app-env: &app-env
   REDIS_SENTINEL_NAME: judge-primary
   # Traces to Jaeger (OTLP/HTTP). Services load src/shared/otel.ts with --import.
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
-  LOG_LEVEL: ${LOG_LEVEL:-info}
+  # Not ${LOG_LEVEL}: host tools set that for themselves, and a `docker compose up`
+  # from the same shell would pass it into recreated containers.
+  LOG_LEVEL: ${SERVICE_LOG_LEVEL:-info}
 
 x-redis-node: &redis-node
   image: redis:7

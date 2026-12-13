@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import util from 'node:util';
-import { DelayedError, UnrecoverableError, Worker } from 'bullmq';
+import { DelayedError, Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
 import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
 import { config } from '../shared/config.js';
@@ -21,6 +21,7 @@ import { createRedis, describeRedis } from '../shared/redis.js';
 import { contextFromTraceparent, SpanKind, withSpan } from '../shared/tracing.js';
 import { checkCapacity, countWorkersOnNode, detectPhysicalCores } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
+import { FetchWatchdog, startFetchWatchdog } from './fetchWatchdog.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
 
@@ -209,9 +210,10 @@ async function processJob(job: Job<SubmissionJob>, token?: string): Promise<Proc
   const id = job.data.submissionId;
   const attempt = job.attemptsMade + 1;
   const jlog = log.child({ submissionId: id, workerId: WORKER_ID, attempt });
-  const parent = contextFromTraceparent(await traceparentFor(job));
+  fetchWatchdog.jobStarted();
   metrics.active.inc();
   try {
+    const parent = contextFromTraceparent(await traceparentFor(job));
     return await withSpan('judge submission', {
       kind: SpanKind.CONSUMER,
       parent,
@@ -234,8 +236,11 @@ async function processJob(job: Job<SubmissionJob>, token?: string): Promise<Proc
     });
   } finally {
     metrics.active.dec();
+    fetchWatchdog.jobEnded();
   }
 }
+
+const fetchWatchdog = new FetchWatchdog(config.fetchStallSeconds * 1000, config.workerConcurrency);
 
 export const worker = new Worker<SubmissionJob, ProcessResult>(
   config.queueName,
@@ -274,13 +279,40 @@ worker.on('ready', () => log.info({ workerId: WORKER_ID, concurrency: config.wor
 
 const metricsServer = startMetricsServer(config.metricsPort);
 
-// Graceful shutdown: close() waits for running jobs (and their containers) to finish.
-async function shutdown(signal: string) {
-  log.info({ signal, workerId: WORKER_ID }, 'shutting down, finishing running jobs');
-  await worker.close();
-  metricsServer.close();
-  await db.end();
-  process.exit(0);
+// Restart this worker if its fetch loop wedges (src/worker/fetchWatchdog.ts). The
+// waiting count goes through a separate fail-fast connection, so a Redis outage
+// skips the check instead of hanging it.
+if (config.fetchStallSeconds > 0) {
+  const watchQueue = new Queue(config.queueName, { connection: createRedis('command') });
+  watchQueue.on('error', () => {}); // reported by the connection's own listener
+  startFetchWatchdog({
+    watchdog: fetchWatchdog,
+    intervalMs: 5_000,
+    waitingCount: () => watchQueue.getWaitingCount(),
+    onStalled: ({ waiting, active, idleMs }) => {
+      log.error(
+        { workerId: WORKER_ID, waiting, active, concurrency: config.workerConcurrency, idleSeconds: Math.round(idleMs / 1000) },
+        'fetch loop stalled: jobs are waiting but this worker takes none; restarting',
+      );
+      void exitAfterClose(1, 'fetch watchdog');
+    },
+  });
 }
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
-process.on('SIGINT', () => void shutdown('SIGINT'));
+
+// Graceful shutdown: close() waits for running jobs (and their containers) to finish.
+// For the watchdog, close() may itself hang on the wedged connection: exit after the
+// longest a running job can take. Anything cut short is recovered by lease expiry.
+async function exitAfterClose(code: number, reason: string) {
+  log.info({ reason, workerId: WORKER_ID }, 'shutting down, finishing running jobs');
+  // With no job running there's nothing to wait for (a wedged close() would only
+  // delay the restart): 5 s. Otherwise the longest a running job can take.
+  const limitMs = fetchWatchdog.activeJobs === 0 ? 5_000 : (config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS) * 1000;
+  const forced = new Promise<'forced'>((resolve) => setTimeout(() => resolve('forced'), limitMs).unref());
+  const result = await Promise.race([worker.close().then(() => 'closed' as const), forced]);
+  if (result === 'forced') log.warn({ workerId: WORKER_ID, limitMs }, 'close did not finish in time; exiting anyway');
+  metricsServer.close();
+  await Promise.race([db.end(), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
+  process.exit(code);
+}
+process.on('SIGTERM', () => void exitAfterClose(0, 'SIGTERM'));
+process.on('SIGINT', () => void exitAfterClose(0, 'SIGINT'));

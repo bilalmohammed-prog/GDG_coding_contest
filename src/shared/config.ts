@@ -117,6 +117,10 @@ export function loadConfig(env: Env = process.env) {
     // Claim lease. Must exceed the worst-case judge time (container timeout +
     // start-up), or slow jobs get taken over (CLAUDE.md invariant #5).
     leaseSeconds: int(env, 'LEASE_SECONDS', 90),
+    // Fetch watchdog (src/worker/fetchWatchdog.ts): a worker with a free slot that has
+    // started no job for this long while jobs wait in the queue restarts itself.
+    // 0 disables it.
+    fetchStallSeconds: int(env, 'FETCH_STALL_SECONDS', 30),
     // Per-test-case CPU time limit, enforced inside the sandbox (driver.py.ts).
     // 1500 ms of CPU = the old 3 s wall-clock limit at --cpus=0.5 on an idle machine
     // (measured: 3.0 s wall gives 1.51 s CPU), minus the dependence on load.
