@@ -17,8 +17,13 @@ CLUSTER=judge
 NETWORK=judge-net
 JOB_DIR=/tmp/judge-jobs
 
+PROM_DIR=infra/prometheus/k8s
+PROM_URL="${PROM_URL:-http://localhost:9090}"
+reload_prometheus() { curl -fsS -X POST "$PROM_URL/-/reload" >/dev/null || echo "warning: could not reload Prometheus at $PROM_URL" >&2; }
+
 if [[ "${1:-}" == "--down" ]]; then
   k3d cluster delete "$CLUSTER"
+  rm -rf "$PROM_DIR" && reload_prometheus
   exit 0
 fi
 
@@ -57,4 +62,18 @@ k3d image import "$IMAGE" -c "$CLUSTER"
 # APP_VERSION) as it is applied: a changed version is a rolling update.
 sed -e "s#image: judge-app:k8s .*#image: $IMAGE#" -e "s#version: dev }#version: $VERSION }#" k8s/worker.yaml | kubectl apply -f -
 kubectl apply -f k8s/keda.yaml
+
+# Prometheus scrapes the pods through the API server (k8s/prometheus.yaml): give it the
+# scrape config, the scraper's token and the cluster CA (git-ignored), then reload.
+kubectl apply -f k8s/prometheus.yaml
+for _ in $(seq 1 30); do
+  token="$(kubectl get secret prometheus-scraper-token -o jsonpath='{.data.token}' 2>/dev/null || true)"
+  [[ -n "$token" ]] && break
+  sleep 1
+done
+mkdir -p "$PROM_DIR"
+base64 -d <<<"$token" >"$PROM_DIR/token"
+kubectl get secret prometheus-scraper-token -o jsonpath='{.data.ca\.crt}' | base64 -d >"$PROM_DIR/ca.crt"
+cp k8s/prometheus-scrape.yml "$PROM_DIR/workers.yml"
+reload_prometheus
 kubectl rollout status deployment/judge-worker --timeout=10m

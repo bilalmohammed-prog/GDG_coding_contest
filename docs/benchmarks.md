@@ -687,10 +687,12 @@ committed `DONE / RUNTIME_ERROR / Unknown problemId` in **238 ms**, a permanent 
 verdict; on **v2** the job is retried (`VersionSkew`, lease released, row left
 unjudged). Worker integration tests on v2: 24/24 (judge, sandbox, version skew).
 
-**Gap found:** Prometheus finds targets through Docker, and pod addresses (10.42.x) aren't
-reachable from the Compose network, so the pod workers' metrics don't reach Grafana.
-During these runs the evidence is the database, the logs (`"version":"v2"` on every line)
-and `kubectl get pods -L version`.
+**Gap found (closed afterwards):** Prometheus found targets through Docker only, and pod
+addresses (10.42.x) aren't reachable from the Compose network, so during these runs the
+pod workers' metrics didn't reach Grafana; the evidence above is the database, the logs
+(`"version":"v2"` on every line) and `kubectl get pods -L version`. Prometheus now
+scrapes the pods through the API server (`k8s/prometheus.yaml`), and the dashboard has a
+Kubernetes row: jobs/sec by worker version, and pods by version against KEDA's target.
 
 ### KEDA: workers scale on queue depth (`k8s/keda.yaml`, `scripts/bench-keda.sh`)
 

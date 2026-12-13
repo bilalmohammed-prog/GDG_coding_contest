@@ -225,7 +225,7 @@ kubectl get pods -L version -w         # leave it on screen
 scripts/k8s-up.sh v2                   # build first: docker compose build worker
 ```
 
-**Show:** pods replaced one at a time. A v1 pod goes `Terminating` and finishes its
+**Show:** pods replaced one at a time (and the Grafana panels below). A v1 pod goes `Terminating` and finishes its
 running jobs (`Completed`); its v2 replacement sits at `Running 0/1`, logging "waiting for
 1 draining worker pod", until the cores are free, then `1/1`. Judging carries on; the
 worker logs carry `"version":"v1"` / `"version":"v2"`. Then `npm run verify`.
@@ -239,8 +239,8 @@ makes the new one wait so the machine never runs more sandboxes than cores. Meas
 **If asked "couldn't Compose do this?":** yes, and at this load it did just as well
 (`docs/benchmarks.md`, Phase 6): Kubernetes makes it one declarative command, not faster.
 
-Grafana doesn't see the pod workers (Prometheus scrapes Docker containers only), so show
-the pod list and logs rather than the dashboard for this step.
+In Grafana, the **Kubernetes** row at the bottom shows the handover: "Jobs/sec by worker
+version" moves from v1 to v2, and "Worker pods vs. KEDA target" shows the pods per version.
 
 ---
 

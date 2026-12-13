@@ -69,4 +69,5 @@ python load_test.py                                  # load test
 - **Advisory locks need a dedicated connection.** The reconciler holds its lock on its own `pg.Client`, not a pooled connection.
 - **BullMQ `jobId` dedup.** Re-adding a job whose id still exists (even `completed`/`failed`) is silently ignored. Remove the old job first.
 - **After a Redis failover, host port 6380 may be a replica** (only `redis-primary` is published): host tests fail with `READONLY`. Fail back with `sentinel failover judge-primary` (see `LOCAL_SETUP.md`), then restart the workers.
+- **Stale config mounts.** Prometheus and Grafana bind-mount `infra/prometheus` and `infra/grafana`. If such a directory is recreated while they run (a branch switch or checkout can do it), the container keeps the old, deleted one: config reloads fail with "no such file" and new dashboards don't appear. Fix: `docker compose up -d --no-deps --force-recreate prometheus grafana`.
 - **Demo timings** live in `.env.demo` (short lease and timeouts). Never use them as production defaults.

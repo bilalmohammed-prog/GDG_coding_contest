@@ -1,0 +1,42 @@
+# Scrape config for the worker pods, through the API server (k8s/prometheus.yaml).
+# scripts/k8s-up.sh copies this file, the scraper's token and the cluster CA into
+# infra/prometheus/k8s/ (git-ignored); prometheus.yml loads infra/prometheus/k8s/*.yml,
+# so without a cluster there's nothing to load. Labels match the Compose workers':
+# job=worker, replica/instance = pod name, so the dashboards work unchanged; `version`
+# is the pod's version label (scripts/k8s-up.sh).
+scrape_configs:
+  - job_name: worker-k8s
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/k8s/ca.crt
+      server_name: k3d-judge-server-0
+    authorization:
+      credentials_file: /etc/prometheus/k8s/token
+    kubernetes_sd_configs:
+      - api_server: https://k3d-judge-server-0:6443
+        role: pod
+        namespaces: { names: [default] }
+        selectors: [{ role: pod, label: app=judge-worker }]
+        tls_config:
+          ca_file: /etc/prometheus/k8s/ca.crt
+        authorization:
+          credentials_file: /etc/prometheus/k8s/token
+    relabel_configs:
+      # One target per pod: its `metrics` port.
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        action: keep
+      - target_label: __address__
+        replacement: k3d-judge-server-0:6443
+      - source_labels: [__meta_kubernetes_pod_name, __meta_kubernetes_pod_container_port_number]
+        separator: ':'
+        target_label: __metrics_path__
+        replacement: /api/v1/namespaces/default/pods/$1/proxy/metrics
+      - target_label: job
+        replacement: worker
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: replica
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+      - source_labels: [__meta_kubernetes_pod_label_version]
+        target_label: version

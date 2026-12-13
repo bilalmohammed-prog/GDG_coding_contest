@@ -289,6 +289,9 @@ docker compose build worker && scripts/k8s-up.sh v1   # create cluster, stop Com
 scripts/k8s-up.sh v2                                   # rolling update to v2 (build first)
 kubectl get pods -L version -w                         # watch it
 kubectl logs -l app=judge-worker -f --prefix           # worker logs ("version" on every line)
+SQUEEZE_AT=30 scripts/bench-keda.sh 200                # KEDA: burst from 0 workers, max 4 -> 2 -> 4 mid-load
+# Prometheus scrapes the pods through the API server; k8s-up.sh writes infra/prometheus/k8s/
+# (git-ignored: scrape config, token, CA) and reloads Prometheus. Grafana: Kubernetes row.
 scripts/bench-rollout.sh none|k8s|compose              # 200 judged, deploy at +30 s (docs/benchmarks.md)
 scripts/k8s-up.sh --down && docker compose up -d worker   # back to Compose workers
 
