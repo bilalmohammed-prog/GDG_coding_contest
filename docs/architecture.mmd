@@ -21,6 +21,13 @@ flowchart TB
     LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
+    subgraph OBS["Observability: watches everything, on no path"]
+        PROM["Prometheus<br/><i>scrapes every service's /metrics;<br/>finds replicas via Docker</i>"]
+        GRAF["Grafana<br/>demo dashboard"]
+        JAE["Jaeger<br/><i>one trace per submission:<br/>API → worker → outbox → Kafka → leaderboard</i>"]
+        PROM --> GRAF
+    end
+
     classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
     classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
@@ -29,3 +36,5 @@ flowchart TB
     class PG,Q store
     class W,REC,DBZ proc
     class K,LS,AN,V events
+    classDef obs fill:#f1f5f9,stroke:#64748b,color:#1f1f1f
+    class PROM,GRAF,JAE obs
