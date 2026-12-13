@@ -29,6 +29,17 @@ If you forget the `export`, Compose recreates Redis/Postgres on 6379/5432,
 fails with `address already in use`, and the API and worker go down with it.
 Run the `export` and `docker compose up -d` again.
 
+**Host tests fail with `READONLY You can't write against a read only replica`?** Only
+the `redis-primary` container has a host port (6380), and after a failover (the chaos
+steps, the demo) it is a replica. Move the primary role back, then restart the workers
+(an idle worker can be wedged by the failover until load arrives):
+
+```bash
+docker compose exec sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name judge-primary
+docker compose exec sentinel-1 redis-cli -p 26379 sentinel failover judge-primary   # repeat until it names redis-primary
+docker compose restart worker
+```
+
 Tip: put the two variables in a `.env` file in the repo root and Compose picks
 them up automatically. (A git-ignored `.env` already exists from the old
 Supabase setup; add the two lines to it or replace it.)
@@ -277,6 +288,16 @@ docker compose logs -f reconciler sentinel-1     # recovery and failover events
 scripts/chaos/kill-worker.sh [replica=1] [restart_after=5]   # prints recovery time
 scripts/chaos/kill-redis-primary.sh [restart_after=15]       # prints failover time
 FAULT_SKIP_ENQUEUE=0.1 docker compose up -d api              # 10% lost enqueues (set back to 0 after!)
+
+# Demo (Phase 5): short timings from .env.demo, every chaos step, then verify (~7 min,
+# ~660 judged submissions). Use the same exports in this shell for the whole demo:
+# Step 2 runs `docker compose up --scale` from it.
+export COMPOSE_ENV_FILES=.env,.env.demo                      # .env.demo alone if you have no .env
+docker compose up -d --scale api=3 --scale worker=4          # .env.demo sets WORKER_CONCURRENCY=2
+npm run demo                                                 # scripts/chaos/run-all.sh; log in tmp/
+npm run reset -- --yes                                       # wipe submissions, queue, leaderboard
+unset COMPOSE_ENV_FILES; docker compose up -d --scale api=3 --scale worker=2   # back to production timings
+# Grafana http://localhost:3002, Jaeger http://localhost:16686, Prometheus http://localhost:9090
 
 # Event pipeline (Phase 4). Host-side tools need the stack's Postgres/Redis/Kafka:
 export DATABASE_URL=postgres://postgres:postgres@localhost:5433/judge REDIS_URL=redis://localhost:6380

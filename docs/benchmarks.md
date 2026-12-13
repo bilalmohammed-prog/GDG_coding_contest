@@ -612,3 +612,27 @@ got the same verdict and score each time. Program 19 got TLE on test 7 (1.5 s CP
 score 5.3) in rehearsals 1–2 and ACCEPTED (15.59) in 3–4, each judged in under 6 s: a
 solution right at the limit, where the core it lands on decides (Phase 1, "CPU time and
 hardware"). Rehearsal 2's "659/659" compared only two runs.
+
+### Against earlier phases (`/finish-phase 5`, 2026-12-13)
+
+Phase 5 added instrumentation and demo tooling, not a new judging path, and its exit runs
+are the demo (a constant 2 submits/s with chaos), which isn't comparable with the
+500-at-once bursts of Phases 0–3. Judging throughput was **not re-measured** with the
+metrics and tracing on (decided at `/finish-phase 5`: no new runs).
+
+| | Phase 0 baseline | Phase 3 (last throughput run) | Phase 5 |
+|---|---|---|---|
+| Judging throughput, 500 at once | 232.2 verdicts/min (1 worker × 10) | 211.0 (1 × 10); 291.0 / 300.3 (4 × 10) | not re-measured |
+| Time to verdict | p50 / p95 67.9 / 116.6 s (500-burst backlog) | 53.3 / 95.6 s (4 × 10) | demo at 2/s through all chaos: p50 / p95 **4.2 / 47.4 s** (rehearsal 4) |
+| Submit path, Nginx + 3 APIs, limiter on | 125.5 req/s (client-bound, single API) | 556 – 745 req/s (200 at once) | **661 / 734 / 752 req/s** (500 at once, tracing on; burst-stall bench) |
+| Errors / lost / mismatched | 0 / 0 / 0 | 0 / 0 / 0 | **0 / 0 / 0**, 0 duplicate results, consumer lag 0 |
+
+The submit path with OpenTelemetry and Prometheus on every request is in the same range
+as Phase 3's without them (different burst sizes, so not a precise overhead figure).
+
+Exit-criteria check at `/finish-phase 5`: no code changed after rehearsal 4 (`git diff
+ef1dd0c HEAD` touches only docs); `verify --since` its start re-run: all five checks
+PASS (661 rehearsal rows + 10 created later by the test suite); Jaeger held 300 of its
+submit traces, **281** crossing api → worker → Debezium hop → leaderboard + analytics
+(the rest were in flight across the worker kill, the Redis failover or the Kafka stop);
+`npm test` 180/180, typecheck clean.

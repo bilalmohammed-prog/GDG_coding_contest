@@ -721,7 +721,7 @@ To get a link for the resume, run the **same `docker-compose.yml`** on one small
 
 > The step-by-step live demo of these tests (on one laptop) is in [`DEMO.md`](DEMO.md).
 
-- **Load test (k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
+- **Load test (`load_test.py`; `--rate` covers constant arrival, so no k6):** submission acceptance latency (p50/p95/p99), throughput (submissions/min), and end-to-end time to verdict, measured as worker count grows (1 → 2 → 4 → 8 nodes) to show horizontal scaling.
 - **Chaos tests**, one per failure in §4, run during a load test:
   - kill the Redis primary
   - kill a worker mid-judge

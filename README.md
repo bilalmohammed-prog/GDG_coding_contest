@@ -112,7 +112,7 @@ Needs Docker with Compose v2, Node 22 and Python 3 with `httpx`. No cloud accoun
 ```bash
 npm install
 docker compose up -d --build                 # build, migrate, start everything
-docker compose up -d --scale api=3 --scale worker=4   # replicas (WORKER_CONCURRENCY x workers <= physical cores)
+WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4   # 4 workers x 2 sandboxes <= 8 physical cores (more workers refuse to start)
 
 curl localhost:8080/healthz                  # through Nginx
 open http://localhost:8080/leaderboard       # live leaderboard
@@ -121,7 +121,7 @@ open http://localhost:16686                  # Jaeger traces
 npm test                                     # unit + integration (integration needs the stack)
 
 # the demo: short timings, then every chaos step + verification
-export COMPOSE_ENV_FILES=.env,.env.demo
+export COMPOSE_ENV_FILES=.env,.env.demo     # .env.demo alone if you have no .env
 docker compose up -d --scale api=3 --scale worker=4
 npm run demo                                 # ~7 min; or run scripts/chaos/<step>.sh one by one
 npm run reset -- --yes                       # wipe submissions, queue and leaderboard between runs
