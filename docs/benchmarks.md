@@ -691,3 +691,32 @@ unjudged). Worker integration tests on v2: 24/24 (judge, sandbox, version skew).
 reachable from the Compose network, so the pod workers' metrics don't reach Grafana.
 During these runs the evidence is the database, the logs (`"version":"v2"` on every line)
 and `kubectl get pods -L version`.
+
+### KEDA: workers scale on queue depth (`k8s/keda.yaml`, `scripts/bench-keda.sh`)
+
+KEDA 2.21.1, Prometheus scaler on the reconciler's `queue_jobs` (waiting + prioritized +
+active + delayed), 1 worker per 4 outstanding jobs, 0 to 4 workers (× 2 sandboxes),
+polling 5 s, cooldown 60 s, scale-down 1 pod per 15 s after a 30 s window. Every run
+starts from **0 workers**; one run each, 200 judged submissions.
+
+| Run | First worker Ready | 4 Ready | Last verdict | Back to 0 | Pods judging | Draining | Lost / retried | `verify` |
+|---|---|---|---|---|---|---|---|---|
+| Burst, 200 at once | +6 s | +11 s | +89.0 s (134.9 verdicts/min) | +149 s | 4 | 0 s | 0 / 0 | pass |
+| Constant 2/s for 100 s | +6 s | +16 s | +101.6 s | +165 s | 4 | 0 s | 0 / 0 | pass |
+| Burst, max forced 4 → 2 → 4 at +30 / +60 s | +11 s | +11 s | +93.1 s (128.4 verdicts/min) | +157 s | **6** | **18 s** | **0 / 0** | pass |
+
+- **Scale-up from zero is fast**: a worker is judging 6 s after the first submission, all
+  four after 11–16 s. Against Phase 3's 158 verdicts/min with 4 × 2 workers already
+  running, the burst ran at 135/min including that start-up.
+- **Natural load never removed a busy worker.** In both natural runs the queue stayed
+  high (at 2/s: 9 – 51 outstanding until the last seconds), so KEDA held 4 workers and
+  removed them only once idle. That's correct, but it doesn't test churn, hence the
+  forced run.
+- **Forced churn: busy workers drain, nothing is lost.** With the maximum lowered to 2 at
+  +30 s, two pods judging slow cases got `SIGTERM` at ~+33 s, kept going for up to ~26 s
+  (`Terminating` 1/1) while the other two carried on, and exited cleanly (`Completed`).
+  Back to 4 at +60 s: KEDA asked for 4 at +67 s (its 5 s polling), Ready at +70 s. Pods
+  holding sandboxes never exceeded 4. 0 retried or taken over: the drain, not the lease,
+  covered every job.
+- **Fallback** (`fallback.replicas: 4` when the metric is missing) is configured, not
+  tested here.
