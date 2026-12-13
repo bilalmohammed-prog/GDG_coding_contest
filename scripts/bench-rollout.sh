@@ -3,7 +3,8 @@
 # submissions at a constant 2/s for 100 s; at 30 s, deploy a new worker version.
 #
 #   scripts/bench-rollout.sh none      k3d workers, no deploy (baseline)
-#   scripts/bench-rollout.sh k8s       k3d workers, rolling update (scripts/k8s-up.sh)
+#   scripts/bench-rollout.sh k8s       k3d workers, rolling update (scripts/k8s-up.sh);
+#                                      DEPLOY_VERSION=v2 names the version deployed
 #   scripts/bench-rollout.sh compose   Compose workers, `up --force-recreate`
 #
 # Workers must already be up as the mode needs: 4 x WORKER_CONCURRENCY 2 either as
@@ -37,7 +38,7 @@ sleep "$DEPLOY_AT"
 DEPLOY="$(psql_q "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")"
 case "$MODE" in
   none) ;;
-  k8s) scripts/k8s-up.sh "bench-$(date +%s)" >"$OUT/deploy.txt" 2>&1 ;;
+  k8s) scripts/k8s-up.sh "${DEPLOY_VERSION:-bench-$(date +%s)}" >"$OUT/deploy.txt" 2>&1 ;;
   compose) WORKER_CONCURRENCY=2 docker compose up -d --no-deps --force-recreate --scale worker=4 worker >"$OUT/deploy.txt" 2>&1 ;;
   *) echo "unknown mode $MODE" >&2; kill "$LOAD"; exit 2 ;;
 esac

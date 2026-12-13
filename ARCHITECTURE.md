@@ -725,7 +725,7 @@ The change is small. Supabase code lives only in `src/supabase.ts` and the resul
 
 To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services. **Deferred** (Phase 6). Going public needs more than TLS: an override that publishes only Caddy's ports (Docker's iptables rules bypass `ufw`), Nginx taking the client address from Caddy (otherwise every visitor shares one per-IP rate-limit bucket), and lower limits, since submissions are unauthenticated. Details in `IMPLEMENTATION_PLAN.md` Phase 6.
 
-**Stretch:** Kubernetes on a local k3d cluster for the stateless services only (API, workers, reconciler; stateful services stay in Compose): rolling worker updates under load, and KEDA scaling workers on queue depth to show the system survives worker churn. The nodes use the host's Docker socket for sandboxes, which is a local-only choice.
+**Stretch (Phase 6):** Kubernetes on a local single-node k3d cluster for the **workers only** (`k8s/worker.yaml`); everything else stays in Compose, reached over `judge-net`. Rolling worker updates under load, and KEDA scaling workers on queue depth to show the system survives worker churn. The node uses the host's Docker socket for sandboxes, a local-only choice. Kubernetes doesn't see the sandboxes, so the core cap stays with the worker's capacity check, which in a pod counts the worker pods on its node, draining ones included, and waits for drains instead of oversubscribing (§3.6 rule 4). Measured: `docs/benchmarks.md`, Phase 6.
 
 ---
 

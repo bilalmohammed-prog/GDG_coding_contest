@@ -636,3 +636,58 @@ PASS (661 rehearsal rows + 10 created later by the test suite); Jaeger held 300 
 submit traces, **281** crossing api → worker → Debezium hop → leaderboard + analytics
 (the rest were in flight across the worker kill, the Redis failover or the Kafka stop);
 `npm test` 180/180, typecheck clean.
+
+## Phase 6 — Kubernetes: deploying new workers mid-load (2026-12-13)
+
+**Setup.** Workers on a local single-node k3d cluster (k3s v1.35.5, `k8s/worker.yaml`,
+`scripts/k8s-up.sh`), 4 pods × `WORKER_CONCURRENCY` 2 = the laptop's 8 physical cores;
+everything else in Compose (3 APIs, per-IP limit raised as in every load run since
+Phase 3). Each run is `scripts/bench-rollout.sh`: `load_test.py --rate 2 --duration 100`
+(200 judged submissions, ~77% of the 158 verdicts/min that 4 × 2 judged in Phase 3), and
+at +30 s a deploy. The load sends the same submissions in the same order every run, so
+runs compare like for like. Its slow cases (time limits, ~30 s each) fill all 8 sandboxes
+about 10 s after the deploy, which stalls commits for ~10 s **in the baseline too**.
+Times to verdict below are from the database (submit → commit); `load_test.py`'s own
+figure (p50 ~50 s) includes its polling delay.
+
+| 3 runs each, deploy at +30 s | Deploy took | Longest gap between commits | Commits in the 30 s after | p50 / p95 / max time to verdict | Last verdict | Lost / retried | `verify` |
+|---|---|---|---|---|---|---|---|
+| No deploy (baseline) | — | 10.6 / 10.6 / 10.7 s | 20 / 20 / 20 | 4.6–4.9 / 23.1 / 38.2–38.3 s | +101.5 s | 0 / 0 | pass ×3 |
+| Kubernetes rolling update | 44–53 s | 10.7 / 10.7 / **16.7** s | 20 / 20 / 19 | 5.4–6.9 / 23.0–25.1 / 38.2–**48.2** s | +101.5 s | 0 / 0 | pass ×3 |
+| Compose `up --force-recreate` | 2 s | 10.6 / 10.7 / 10.6 s | 20 / 20 / 20 | 4.7–5.0 / 23.1 / 38.2–38.4 s | +101.5 s | 0 / 0 | pass ×3 |
+
+**What it shows.** Both ways of deploying lose nothing. At +30 s the jobs in flight are
+short (under 1 s), so Compose stops all 4 workers, restarts them in 2 s and nothing is
+measurably affected. The rolling update was slightly *worse*: it runs at 6 of 8 sandboxes
+for ~50 s, because each new pod waits for the one it replaces to drain, and that stretch
+overlaps the slow cases. **Kubernetes isn't faster here.** What it adds is a one-command
+declarative rollout that drains each worker and, with the capacity check's Kubernetes
+mode, never runs more sandboxes than cores: in one rollout the 4 new pods waited 15 polls
+(~30 s) in total for drains, and each started as "worker 4 of 4".
+
+Not measured (decided to skip): a deploy while long jobs are running, where Compose would
+stop taking new jobs on all workers until the slowest one finishes (up to ~30 s) and a
+rolling update would keep 3 of 4 taking jobs. That's a hypothesis, not a result.
+
+### The hotfix rehearsal: v1 → v2 mid-load
+
+v1 = the worker before the version-skew fix (`e1e0a8c`), v2 = with it (`f003046`).
+`DEPLOY_VERSION=v2 scripts/bench-rollout.sh k8s`, same load:
+
+| | Result |
+|---|---|
+| Submissions | **200/200 DONE, 0 lost, 0 retried, `verify` pass** (all five checks) |
+| Judged by | v1: 76 (last commit 14:22:04), v2: 124 (first 14:21:31): both versions judged side by side for 33 s |
+| Rollout | 42 s; one pod at a time: v1 `Terminating` → `Completed` (drained, clean exit) while its v2 replacement sat `Running 0/1` (waiting for cores), then `1/1` |
+| Effect | longest gap 10.6 s, 20 commits in the 30 s after, p50 / p95 4.7 / 23.2 s: within the baseline's range |
+
+**The fix itself** (`tests/integration/versionSkew.test.ts`, a row and job for a problem
+the API knows but the worker doesn't, as a newer API would write): on **v1** the worker
+committed `DONE / RUNTIME_ERROR / Unknown problemId` in **238 ms**, a permanent wrong
+verdict; on **v2** the job is retried (`VersionSkew`, lease released, row left
+unjudged). Worker integration tests on v2: 24/24 (judge, sandbox, version skew).
+
+**Gap found:** Prometheus finds targets through Docker, and pod addresses (10.42.x) aren't
+reachable from the Compose network, so the pod workers' metrics don't reach Grafana.
+During these runs the evidence is the database, the logs (`"version":"v2"` on every line)
+and `kubectl get pods -L version`.

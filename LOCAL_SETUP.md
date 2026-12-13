@@ -284,6 +284,14 @@ npm run bench:ratelimit                                      # limiter cost per 
 scripts/bench-submit.sh S5 nginx 3 on 200 3                  # label, direct|nginx, APIs, limiter on|off, n, runs
 docker compose logs -f reconciler sentinel-1     # recovery and failover events
 
+# Kubernetes (Phase 6): workers on a local k3d cluster (needs k3d + kubectl), the rest in Compose
+docker compose build worker && scripts/k8s-up.sh v1   # create cluster, stop Compose workers, deploy v1
+scripts/k8s-up.sh v2                                   # rolling update to v2 (build first)
+kubectl get pods -L version -w                         # watch it
+kubectl logs -l app=judge-worker -f --prefix           # worker logs ("version" on every line)
+scripts/bench-rollout.sh none|k8s|compose              # 200 judged, deploy at +30 s (docs/benchmarks.md)
+scripts/k8s-up.sh --down && docker compose up -d worker   # back to Compose workers
+
 # Chaos (Phase 2), each while a load test runs; then `npm run verify`
 scripts/chaos/kill-worker.sh [replica=1] [restart_after=5]   # prints recovery time
 scripts/chaos/kill-redis-primary.sh [restart_after=15]       # prints failover time

@@ -215,6 +215,33 @@ docker exec judge-worker-1 tc qdisc add dev eth0 root netem delay 200ms loss 5%
 docker exec judge-worker-1 tc qdisc del dev eth0 root
 ```
 
+### Step 9 (optional, Phase 6) — Hotfix mid-load with Kubernetes (2 min)
+
+Needs the workers on the local k3d cluster, on v1 (`scripts/k8s-up.sh v1`; it stops the
+Compose workers). Load running as usual. Second terminal:
+
+```bash
+kubectl get pods -L version -w         # leave it on screen
+scripts/k8s-up.sh v2                   # build first: docker compose build worker
+```
+
+**Show:** pods replaced one at a time. A v1 pod goes `Terminating` and finishes its
+running jobs (`Completed`); its v2 replacement sits at `Running 0/1`, logging "waiting for
+1 draining worker pod", until the cores are free, then `1/1`. Judging carries on; the
+worker logs carry `"version":"v1"` / `"version":"v2"`. Then `npm run verify`.
+
+**Say:** "I simulated a mid-contest hotfix: a real bug, where a worker that didn't know a
+problem gave a permanent wrong verdict instead of retrying. Kubernetes replaces the
+workers one at a time, each finishing its jobs first, and the worker's capacity check
+makes the new one wait so the machine never runs more sandboxes than cores. Measured:
+200 of 200 judged, 0 lost, both versions judging side by side for 33 s."
+
+**If asked "couldn't Compose do this?":** yes, and at this load it did just as well
+(`docs/benchmarks.md`, Phase 6): Kubernetes makes it one declarative command, not faster.
+
+Grafana doesn't see the pod workers (Prometheus scrapes Docker containers only), so show
+the pod list and logs rather than the dashboard for this step.
+
 ---
 
 ## Part D — Proof: the verification script (1 min, the most important screen)
