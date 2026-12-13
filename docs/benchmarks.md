@@ -334,7 +334,7 @@ So Phase 0 – 2's "API throughput" figures (125 – 134 req/s) measured this cl
 machine that was also judging; they say little about the API. They stay as recorded, for
 comparison under the same method.
 
-**4. Burst stalls: open.** With the fixed client, some runs of 500 had a stall: p95 1.6 –
+**4. Burst stalls: closed, not reproduced.** With the fixed client, some runs of 500 had a stall: p95 1.6 –
 1.8 s and max 1.7 – 1.9 s instead of ~0.5 s, which cut the rate to 250 – 295 req/s. Seen
 in 3 of 9 runs above, and in 5 of 6 runs sent 2 s apart; the first run after a pause was
 always clean. What it is not, checked during stalling runs:
@@ -351,7 +351,10 @@ row; the 1.0 – 1.4 s extra wait looks like a TCP retransmission timeout on the
 connections the client opens, but the cause is unconfirmed. Next step (Phase 5): per-hop
 timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run.
 
-*Phase 5 follow-up (2026-12-13): not reproduced.* Per-hop timing was added
+*Phase 5 follow-up (2026-12-13): not reproduced; closed.* Closed at `/finish-phase 5`:
+the per-hop timing below stays in place (`TIMING=1`), so a future stalling run can be
+explained from its own data. The Phase 3 numbers above are unaffected; the stalls cost
+throughput only in back-to-back bursts of 500, never correctness. Per-hop timing was added
 (`TIMING=1 scripts/bench-submit.sh`): Nginx logs `$request_time`,
 `$upstream_connect_time` and `$upstream_header_time` for requests flagged
 `X-Debug-Timing: 1`, `load_test.py` writes each request's start and answer time

@@ -288,7 +288,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 
 ### Tasks
 
-- [ ] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue).
+- [x] Carried over from Phase 3: find the ~1.5 s stalls in submit bursts of 500 (`docs/benchmarks.md`, Phase 3 "Burst stalls: open"): per-hop timing (Nginx `$upstream_connect_time`, API request spans) on a stalling run. Use `scripts/bench-submit.sh` (throwaway queue). Closed, not reproduced: per-hop timing built (`TIMING=1`), 0 stalls in 3 × 500, 0 TCP retransmits (`docs/benchmarks.md`).
 
 **5.1 Metrics**
 - [x] `src/shared/metrics.ts` (`prom-client`), `/metrics` on every service, labelled by instance. These are the metrics listed in `ARCHITECTURE.md` §3.11 and `DEMO.md` §A.2, including:
