@@ -114,6 +114,9 @@ export function loadConfig(env: Env = process.env) {
     // On Kubernetes (Phase 6), the capacity check counts worker pods instead of compose
     // containers. POD_NAME, POD_NAMESPACE and NODE_NAME come from the downward API
     // (k8s/worker.yaml); without POD_NAME the compose rules apply.
+    // Build/deploy version shown in every log line and in the pod's `version` label
+    // (scripts/k8s-up.sh sets it to the image tag), so a rollout shows old and new apart.
+    appVersion: str(env, 'APP_VERSION', 'dev'),
     podName: str(env, 'POD_NAME', ''),
     podNamespace: str(env, 'POD_NAMESPACE', 'default'),
     nodeName: str(env, 'NODE_NAME', ''),

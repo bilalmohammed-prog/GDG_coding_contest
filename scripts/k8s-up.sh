@@ -46,6 +46,7 @@ fi
 
 docker tag judge-app "$IMAGE"
 k3d image import "$IMAGE" -c "$CLUSTER"
-# The version goes into the manifest as it is applied: a changed image is a rolling update.
-sed "s#image: judge-app:k8s .*#image: $IMAGE#" k8s/worker.yaml | kubectl apply -f -
+# The version goes into the manifest (image tag and pod label, which the worker logs as
+# APP_VERSION) as it is applied: a changed version is a rolling update.
+sed -e "s#image: judge-app:k8s .*#image: $IMAGE#" -e "s#version: dev }#version: $VERSION }#" k8s/worker.yaml | kubectl apply -f -
 kubectl rollout status deployment/judge-worker --timeout=10m
