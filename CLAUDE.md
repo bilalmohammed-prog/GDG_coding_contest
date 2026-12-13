@@ -15,7 +15,7 @@ a measured number.
 | `docs/benchmarks.md` | Measured numbers per phase. |
 | `docs/architecture.mmd` / `.png` | Diagram source and render. |
 
-`Readme` is the project overview (demo numbers, how to run it); the original hosted system is in `docs/history.md`.
+`README.md` is the project overview (demo numbers, how to run it); the original hosted system is in `docs/history.md`.
 
 ## How to work on a phase
 

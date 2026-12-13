@@ -107,7 +107,7 @@ Dockerfile.judge
   - unit tests for scoring and `answersMatch`
   - one integration test that submits a known-correct and a known-wrong solution to the running stack and checks the verdicts
 - [x] Run `load_test.py` against the local stack. **Record the baseline:** throughput, p50/p95 time to verdict, error count.
-- [x] Update `Readme`: how to run locally.
+- [x] Update `README.md`: how to run locally.
 
 ### Exit criteria
 - `docker compose up` runs the judge with no cloud accounts or keys.
@@ -318,7 +318,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - A full `DEMO.md` rehearsal (Parts B–D) runs in ≤ 8 minutes and `verify` passes.
 - One submission's trace in Jaeger crosses every service.
 - Screen recording, screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
-- `Readme` rewritten: what it is, the architecture diagram, how to run it, the demo GIF and the numbers.
+- `README.md` rewritten: what it is, the architecture diagram, how to run it, the demo GIF and the numbers.
 
 ---
 

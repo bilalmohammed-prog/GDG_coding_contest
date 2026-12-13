@@ -8,7 +8,7 @@ problem; the "Why" and "Alternatives considered" sections record those decisions
 [§4](#4-failure-cases-and-how-the-design-handles-them) lists every failure case the design
 handles.
 
-> **Status:** design / roadmap. The current implementation is described in `Readme`.
+> **Status:** built through Phase 5. `README.md` gives the overview, the demo numbers and how to run it.
 > Phases are tracked in [§9 Roadmap](#9-roadmap).
 
 ---
