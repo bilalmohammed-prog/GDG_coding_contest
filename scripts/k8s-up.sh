@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Run the judge workers on a local k3d cluster instead of Docker Compose (Phase 6,
+# k8s/worker.yaml). The rest of the stack stays in Compose and must already be up.
+#
+#   scripts/k8s-up.sh [version]   create the cluster if needed, then deploy judge-app as
+#                                 judge-app:k8s-<version> (default: the git commit) and
+#                                 wait for the rollout. Running it again with a new version
+#                                 is a rolling update.
+#   scripts/k8s-up.sh --down      delete the cluster (start the Compose workers again
+#                                 with `docker compose up -d worker`).
+#
+# Needs k3d and kubectl. Single node: "this node" in the capacity check is this machine.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+CLUSTER=judge
+NETWORK=judge-net
+JOB_DIR=/tmp/judge-jobs
+
+if [[ "${1:-}" == "--down" ]]; then
+  k3d cluster delete "$CLUSTER"
+  exit 0
+fi
+
+VERSION="${1:-$(git rev-parse --short HEAD)}"
+IMAGE="judge-app:k8s-$VERSION"
+
+if ! k3d cluster list "$CLUSTER" >/dev/null 2>&1; then
+  mkdir -p "$JOB_DIR"
+  # Attached to the Compose network, so pods resolve postgres, sentinel-1… by name.
+  # The Docker socket and job directory pass through at the same paths as on the host:
+  # sandboxes are started by the host daemon, which resolves -v paths on the host.
+  k3d cluster create "$CLUSTER" --network "$NETWORK" --servers 1 --agents 0 --no-lb \
+    --k3s-arg "--disable=traefik@server:0" --k3s-arg "--disable=servicelb@server:0" \
+    --k3s-arg "--disable=metrics-server@server:0" \
+    -v /var/run/docker.sock:/var/run/docker.sock@server:0 \
+    -v "$JOB_DIR:$JOB_DIR@server:0" --wait
+fi
+
+# Compose workers would share the cores without being counted by the pods' check
+# (and the other way round): only one set of workers runs at a time.
+if [[ -n "$(docker compose ps -q worker 2>/dev/null)" ]]; then
+  echo "stopping the Compose workers (one set of workers at a time)"
+  docker compose stop worker
+fi
+
+docker tag judge-app "$IMAGE"
+k3d image import "$IMAGE" -c "$CLUSTER"
+# The version goes into the manifest as it is applied: a changed image is a rolling update.
+sed "s#image: judge-app:k8s .*#image: $IMAGE#" k8s/worker.yaml | kubectl apply -f -
+kubectl rollout status deployment/judge-worker --timeout=10m

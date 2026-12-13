@@ -19,7 +19,7 @@ import type { Logger } from '../shared/logger.js';
 import { initMetrics, startMetricsServer, workerMetrics } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { contextFromTraceparent, SpanKind, withSpan } from '../shared/tracing.js';
-import { checkCapacity, countWorkersOnNode, detectPhysicalCores } from './capacity.js';
+import { checkCapacity, countWorkersOnNode, detectPhysicalCores, listWorkerPods, rankWorkerPods, waitForCapacity } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
 import { FetchWatchdog, startFetchWatchdog } from './fetchWatchdog.js';
 import { judgeSubmission } from './judge.js';
@@ -66,10 +66,30 @@ async function checkNodeCapacity(): Promise<void> {
   const { cores, source: coreSource } = config.nodePhysicalCores > 0
     ? { cores: config.nodePhysicalCores, source: 'NODE_PHYSICAL_CORES' }
     : await detectPhysicalCores();
-  const { workers, rank, source: workerSource } = await countWorkersOnNode();
-  const result = checkCapacity({
-    workers, rank, concurrency: config.workerConcurrency, cores, allowOversubscription: config.allowCpuOversubscription,
+  const check = (r: { workers: number; rank: number }) => checkCapacity({
+    workers: r.workers, rank: r.rank, concurrency: config.workerConcurrency, cores, allowOversubscription: config.allowCpuOversubscription,
   });
+  let result;
+  let workerSource;
+  if (config.podName) {
+    // Kubernetes: count worker pods on this node, draining ones included, and wait for
+    // drains to finish rather than oversubscribe (capacity.ts). Until this passes the
+    // metrics port isn't open, so the pod isn't Ready and a rolling update holds.
+    workerSource = `pods ${config.workerPodSelector} on node ${config.nodeName || '(any)'}`;
+    ({ result } = await waitForCapacity({
+      count: async () => rankWorkerPods(await listWorkerPods({
+        namespace: config.podNamespace, nodeName: config.nodeName, selector: config.workerPodSelector,
+      }), config.podName),
+      check,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      now: () => Date.now(),
+      onWait: (r, c) => log.info(`waiting for ${r.draining} draining worker pod(s): ${c.message}`),
+    }, { maxWaitMs: (config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS + 10) * 1000, pollMs: 2_000 }));
+  } else {
+    const counted = await countWorkersOnNode();
+    workerSource = counted.source;
+    result = check(counted);
+  }
   const detail = `(cores: ${coreSource}; workers: ${workerSource})`;
   if (!result.ok) {
     log.fatal(`refusing to start: ${result.message} ${detail}`);

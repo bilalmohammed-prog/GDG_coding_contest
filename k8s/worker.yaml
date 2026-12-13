@@ -1,0 +1,103 @@
+# Judge workers on a local single-node k3d cluster (Phase 6). Only the workers run here:
+# Postgres, Redis, Kafka, the API and the reconciler stay in Docker Compose, reached over
+# judge-net (the cluster is attached to it). Created by scripts/k8s-up.sh.
+#
+# LOCAL ONLY: sandboxes are started through the host's Docker socket, passed into the
+# k3d node and from there into the pod (hostPath). Production would need a Docker-in-Docker
+# sidecar, a Job per submission, or another sandbox runtime. The sandbox flags themselves
+# are unchanged (src/worker/judge.ts). Kubernetes doesn't see the sandboxes (they're host
+# containers, not part of the pod), so the core cap is enforced by the worker's own
+# capacity check (src/worker/capacity.ts), which counts these pods.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: judge-worker
+---
+# The capacity check lists the worker pods on its node: read-only, pods only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: judge-worker-pod-reader
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: judge-worker-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: judge-worker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: judge-worker-pod-reader
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: judge-worker
+  labels: { app: judge-worker }
+spec:
+  # 4 x WORKER_CONCURRENCY 2 = the laptop's 8 physical cores (LOCAL_SETUP.md).
+  replicas: 4
+  selector:
+    matchLabels: { app: judge-worker }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Never an extra pod: all sandboxes must fit the cores. One pod at a time is
+      # replaced; its replacement waits (capacity check) until it has drained, and isn't
+      # Ready until then, so the rollout moves at the pace of the drains.
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels: { app: judge-worker }
+    spec:
+      serviceAccountName: judge-worker
+      # Just above the worker's own forced exit: it waits for running jobs up to
+      # CONTAINER_TIMEOUT_SECONDS + 15 s (src/worker/worker.ts), so Kubernetes never
+      # kills a job the worker would still finish. Keep in step with CONTAINER_TIMEOUT_SECONDS.
+      terminationGracePeriodSeconds: 50
+      containers:
+        - name: worker
+          image: judge-app:k8s # judge-app:k8s-<version>, filled in by scripts/k8s-up.sh
+          imagePullPolicy: Never # imported into the cluster with `k3d image import`
+          command: [node, --import, ./dist/src/shared/otel.js, dist/src/worker/worker.js]
+          # Root to use the host Docker socket, as in docker-compose.yml.
+          securityContext: { runAsUser: 0 }
+          env:
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+            - { name: WORKER_POD_SELECTOR, value: app=judge-worker }
+            # Same values as docker-compose.yml (x-app-env and the worker service).
+            - { name: DATABASE_URL, value: "postgres://postgres:postgres@postgres:5432/judge" }
+            - { name: REDIS_SENTINELS, value: "sentinel-1:26379,sentinel-2:26379,sentinel-3:26379" }
+            - { name: REDIS_SENTINEL_NAME, value: judge-primary }
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://jaeger:4318" }
+            - { name: OTEL_SERVICE_NAME, value: worker }
+            - { name: LOG_LEVEL, value: info }
+            - { name: WORKER_CONCURRENCY, value: "2" }
+            - { name: CONTAINER_TIMEOUT_SECONDS, value: "30" }
+            - { name: LEASE_SECONDS, value: "90" }
+            - { name: JOB_DIR, value: /tmp/judge-jobs }
+          ports:
+            - { name: metrics, containerPort: 9100 }
+          # The metrics port opens only after the capacity check passes and the BullMQ
+          # worker exists (src/worker/worker.ts): Ready = has cores and takes jobs.
+          readinessProbe:
+            tcpSocket: { port: metrics }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: docker-sock, mountPath: /var/run/docker.sock }
+            # Same absolute path as on the host: the host daemon resolves sandbox -v paths.
+            - { name: job-dir, mountPath: /tmp/judge-jobs }
+      volumes:
+        - name: docker-sock
+          hostPath: { path: /var/run/docker.sock, type: Socket }
+        - name: job-dir
+          hostPath: { path: /tmp/judge-jobs, type: Directory }
