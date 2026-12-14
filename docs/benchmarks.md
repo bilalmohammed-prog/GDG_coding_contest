@@ -824,9 +824,10 @@ resolves 4 names at a time, so lookups queue in 4 s steps. Effects: every pod sp
 between its capacity check and `ready` (while its metrics port, and so Kubernetes'
 readiness, was already up), Redis clients logged `connect ETIMEDOUT`, and the run was slow
 (66.5 verdicts/min, p50 84.5 s), so **its timing numbers don't measure the design.** Fix
-not applied (outside this run's scope): `dnsConfig: { options: [{ name: ndots, value: "1" }] }`
+not applied in this run: `dnsConfig: { options: [{ name: ndots, value: "1" }] }`
 in `k8s/worker.yaml`, so bare names resolve first; and readiness should wait for the
-worker's `ready`, not just the metrics port.
+worker's `ready`, not just the metrics port. (Fixed afterwards, see the next section;
+`ndots: 1` turned out **not** to help dotless names.)
 
 ## After Phase 6 — Pod DNS and readiness fix (2026-12-14, branch `fix-k8s-pod-dns`)
 
