@@ -25,8 +25,9 @@ describe('version skew', () => {
 
     try {
       // First attempt fails with VersionSkew; the job waits in `delayed` for its retry.
+      // 90 s: with the k3d workers at 0, KEDA has to start one first (~34 s measured).
       let job = await queue.getJob(id);
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + 90_000;
       while (Date.now() < deadline && (job?.attemptsMade ?? 0) < 1) {
         await new Promise((r) => setTimeout(r, 200));
         job = await queue.getJob(id);

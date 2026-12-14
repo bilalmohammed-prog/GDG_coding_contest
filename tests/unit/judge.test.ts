@@ -160,7 +160,7 @@ describe('driver scripts (out-of-process measurement)', () => {
 
   it('the child installs the tracer, then the hook, then runs the contestant code', () => {
     const settrace = child.indexOf('sys.settrace(tracer)');
-    const hook = child.indexOf('sys.addaudithook(__judge_hook)');
+    const hook = child.indexOf('sys.addaudithook(hook)');
     const exec = child.indexOf('exec(code, namespace)');
     expect(settrace).toBeGreaterThan(-1);
     expect(settrace).toBeLessThan(hook);

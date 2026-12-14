@@ -34,13 +34,14 @@
 // count. Counting opcodes means tracing the interpreter that runs the code, and that
 // process can, in principle, rewrite its own memory. The child makes it hard: the tracer
 // is installed before the contestant's code and keeps its state in default arguments
-// (closure cells can be rewritten without an audit event; defaults can't), the counter
-// is an itertools.count (it can only go up), and an audit hook, which can't be removed,
+// (closure cells can be rewritten without an audit event; defaults can't), the counter is
+// an itertools.count (it can only go up), and an audit hook, which can't be removed,
 // blocks the known routes: sys.settrace/setprofile, reaching frames (_getframe,
-// tracebacks, generators, gc), rewriting functions, ctypes and test modules, /proc and
-// /dev (except /dev/shm, which the parent wipes), symlinks, exec and signals. The result must carry a per-test token the
-// contestant can't read, and a passing test that counted 0 opcodes is rejected. Python's
-// docs say audit hooks are not a sandbox; the per-test score cap (1 point) bounds the gain.
+// tracebacks, generators, gc), replacing the tracer's or the hook's code or defaults,
+// ctypes and test modules, /proc and /dev (except /dev/shm, which the parent wipes),
+// symlinks, exec and signals. The result must carry a per-test token the contestant can't
+// read, and a passing test that counted 0 opcodes is rejected. Python's docs say audit
+// hooks are not a sandbox; the per-test score cap (1 point) bounds the gain.
 //
 // Opcode counting is unchanged: sys.settrace with f_trace_opcodes, only inside the entry
 // call and what it calls; C builtins (sorted(), dict, ...) count as one call.
@@ -302,17 +303,25 @@ def __judge_hook(event, args,
                  _frame_attrs=frozenset(("tb_frame", "gi_frame", "cr_frame", "ag_frame", "f_back")),
                  _fn_attrs=frozenset(("__code__", "__defaults__", "__kwdefaults__")),
                  _dev_ok=frozenset(("/dev/null", "/dev/zero", "/dev/random", "/dev/urandom")),
-                 _Err=RuntimeError, _str=str, _bytes=bytes, _int=int, _type=type,
-                 _decode=bytes.decode, _split=str.split, _startswith=str.startswith, _join=str.join):
-    # Plain function, state only in immutable defaults: nothing here the contestant can
-    # rewrite (setting __code__ / __defaults__ is itself refused below).
+                 _Err=RuntimeError, _NoFrame=ValueError, _str=str, _bytes=bytes, _int=int, _type=type,
+                 _decode=bytes.decode, _split=str.split, _startswith=str.startswith, _join=str.join,
+                 *, _protected=()):
+    # State only in defaults. Unreachable once installed: the bootstrap removes its global
+    # name, and hooks can't be listed. _protected (set just before installing) names the
+    # functions whose code and defaults can't be replaced: this hook and the tracer.
+    if event == "sys._getframe":
+        # ValueError, not RuntimeError: the standard library calls _getframe to name the
+        # caller's module (namedtuple, enum, typing) and falls back to a default on
+        # ValueError ("call stack is not deep enough"), as on Pythons without frames.
+        raise _NoFrame("blocked by the judge: sys._getframe")
     if event in _blocked:
         raise _Err("blocked by the judge: " + event)
     if event == "import" and args[0] in _modules:
         raise _Err("blocked by the judge: import " + args[0])
     if event == "object.__getattr__" and args[1] in _frame_attrs:
         raise _Err("blocked by the judge: " + args[1])
-    if event == "object.__setattr__" and args[1] in _fn_attrs:
+    if event == "object.__setattr__" and args[1] in _fn_attrs and (
+            args[0] is _protected[0] or args[0] is _protected[1]):
         raise _Err("blocked by the judge: setting " + args[1])
     if event == "open":
         path = args[0]
@@ -332,6 +341,7 @@ def __judge_hook(event, args,
             raise _Err("blocked by the judge: open " + full)
 
 def __judge_main(_type=type, _str=str, _BaseException=BaseException, _NameError=NameError):
+    global __judge_hook
     fd = int(sys.argv[1])
     os.set_inheritable(fd, False)
     out = os.fdopen(fd, "w")
@@ -368,8 +378,12 @@ def __judge_main(_type=type, _str=str, _BaseException=BaseException, _NameError=
             _step()
         return _self
     tracer.__defaults__ = (step, tracer)
+    hook = __judge_hook
+    del __judge_hook  # not reachable through import __main__
+    hook.__kwdefaults__ = {"_protected": (hook, tracer)}
     sys.settrace(tracer)  # before the hook: from here on, nobody can change it
-    sys.addaudithook(__judge_hook)
+    sys.addaudithook(hook)
+    del hook
 
     before = after = None
     namespace = {"__name__": "__main__", "__builtins__": __builtins__}

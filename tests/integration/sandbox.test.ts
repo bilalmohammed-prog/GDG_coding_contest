@@ -170,6 +170,29 @@ describe('out-of-process measurement: what a test process cannot do', () => {
     expect(gen.results?.[0]).toMatchObject(blocked('gi_frame'));
   });
 
+  it('rewrite the tracer (reachable through sys.gettrace) or find the hook through __main__', async () => {
+    const tracer = await sandbox('import sys\ndef f(x):\n    sys.gettrace().__defaults__ = (lambda: 0, None)\n    return x * 2\n', 1);
+    expect(tracer.results?.[0]).toMatchObject(blocked('setting __defaults__'));
+    const main = await sandbox("import __main__\ndef f(x):\n    return [n for n in dir(__main__) if 'hook' in n]\n", 1);
+    expect(main.results?.[0]).toMatchObject({ ok: true, output: [] });
+  });
+
+  it('reach the bootstrap frame through sys._getframe; the standard library still works without it', async () => {
+    const direct = await sandbox('import sys\ndef f(x):\n    return str(sys._getframe(1).f_locals)\n', 1);
+    expect(direct.results?.[0]).toMatchObject({ ok: false, error: 'ValueError: blocked by the judge: sys._getframe' });
+    // namedtuple, enum and typing ask _getframe for the caller's module and fall back on ValueError.
+    const stdlib = await sandbox(`
+import collections, enum, typing, socket
+P = collections.namedtuple('P', 'a b')
+Color = enum.Enum('Color', 'RED GREEN')
+class Q(typing.NamedTuple):
+    a: int
+def f(x):
+    return [P(x, 2).a, Color.RED.value, Q(x).a, socket.AF_INET.value]
+`, 1);
+    expect(stdlib.results?.[0]).toMatchObject({ ok: true, output: [1, 1, 1, 2] });
+  });
+
   it('fake its CPU time: the parent measures it from the kernel', async () => {
     const r = await sandbox(`
 import resource, time
