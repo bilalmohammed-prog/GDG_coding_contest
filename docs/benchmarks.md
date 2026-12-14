@@ -809,3 +809,22 @@ one-time costs the old driver charged to test 1).
     workers that takes ~34 s (KEDA start, then the pod's first Redis connections time out
     once before connecting, ready 12 s after the capacity check). Now 90 s.
 
+**Follow-up run for the takeovers** (same day, `DEPLOY_VERSION=v6 scripts/bench-rollout.sh k8s`
+from 0 workers, every worker pod's log streamed to a file from its creation, plus
+Kubernetes events): **not reproduced**: 200/200, 0 lost, **0 retried or taken over**,
+`verify` pass. No pod got `SIGTERM` before its worker was `ready`, and the code registers
+the `SIGTERM` handler in the same synchronous pass that creates the BullMQ worker, so a
+pod can't claim a job before it has one. The takeovers stay an open item.
+
+What the logs did show: **every DNS lookup inside a pod took 4–12 s.** The laptop had just
+joined a network that hands out a search domain, the k3d node passed it into the pods'
+`resolv.conf` after the cluster domains, and with `ndots:5` a bare name like `sentinel-1`
+is tried there (the router answers only after a timeout) before the bare name. Node
+resolves 4 names at a time, so lookups queue in 4 s steps. Effects: every pod spent 12 s
+between its capacity check and `ready` (while its metrics port, and so Kubernetes'
+readiness, was already up), Redis clients logged `connect ETIMEDOUT`, and the run was slow
+(66.5 verdicts/min, p50 84.5 s), so **its timing numbers don't measure the design.** Fix
+not applied (outside this run's scope): `dnsConfig: { options: [{ name: ndots, value: "1" }] }`
+in `k8s/worker.yaml`, so bare names resolve first; and readiness should wait for the
+worker's `ready`, not just the metrics port.
+
