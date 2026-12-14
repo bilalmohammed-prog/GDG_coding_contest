@@ -1,0 +1,52 @@
+# KEDA scales the judge workers on queue depth (Phase 6). Applied by scripts/k8s-up.sh,
+# which installs KEDA first if it's missing.
+#
+# The metric is the reconciler's `queue_jobs` gauge (BullMQ's own getJobCounts, so it
+# doesn't depend on BullMQ's Redis key layout), read from the Compose Prometheus:
+#   waiting + prioritized: not started yet
+#   active:  running now. Without it the queue looks empty while jobs still run, and
+#            KEDA would scale to zero mid-job
+#   delayed: backoff retries and jobs waiting out another worker's lease
+# `max by (state)`: if more than one reconciler reports, they report the same counts.
+#
+# Scaling down drains, never kills: a removed pod gets SIGTERM, finishes its running jobs
+# (grace period in k8s/worker.yaml) and exits; a pod started meanwhile waits for the
+# drain in its capacity check, so the cores are never oversubscribed.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: judge-worker
+spec:
+  scaleTargetRef:
+    name: judge-worker
+  # 0 when the queue is empty; at most 4 x WORKER_CONCURRENCY 2 = 8 physical cores.
+  minReplicaCount: 0
+  maxReplicaCount: 4
+  pollingInterval: 5 # seconds; Prometheus scrapes every 5 s
+  cooldownPeriod: 60 # seconds with nothing queued or running before scaling to zero
+  # Prometheus or the reconciler down (no metric): run at full size rather than stop judging.
+  fallback:
+    failureThreshold: 3
+    replicas: 4
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies: [{ type: Pods, value: 4, periodSeconds: 5 }]
+        # One pod at a time, so a shrinking queue drains workers gradually.
+        scaleDown:
+          stabilizationWindowSeconds: 30
+          policies: [{ type: Pods, value: 1, periodSeconds: 15 }]
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus:9090
+        query: sum(max by (state) (queue_jobs{job="reconciler", state=~"waiting|prioritized|active|delayed"}))
+        # One worker per 4 outstanding jobs (2 running + 2 waiting): 16 or more -> 4 workers.
+        threshold: "4"
+        # Any job at all wakes the workers from zero.
+        activationThreshold: "0"
+        # No result (reconciler down) is an error, so the fallback above applies, not 0.
+        ignoreNullValues: "false"

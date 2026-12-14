@@ -10,14 +10,16 @@ It started as a single hosted app (Supabase, Upstash, Vercel; see
 **distributed system that runs locally with Docker Compose**: several API replicas behind
 Nginx, a Redis queue with Sentinel failover, N workers, a Postgres source of truth with a
 transactional outbox, Debezium → Kafka → consumers for the leaderboard, and Prometheus,
-Grafana and Jaeger to watch it. Every component is there because a failure case needed
+Grafana and Jaeger to watch it. Optionally the workers run on a local Kubernetes (k3d)
+cluster instead, with rolling updates and KEDA scaling them on queue depth. Every component is there because a failure case needed
 it (`ARCHITECTURE.md` §4), and every claim below is a test or a measured number
 ([`docs/benchmarks.md`](docs/benchmarks.md)).
 
 **Stack:** TypeScript (Node 22, ESM) · Express · BullMQ · Redis + Sentinel · PostgreSQL ·
-Debezium · Kafka (KRaft) · Docker · Nginx · Prometheus · Grafana · OpenTelemetry/Jaeger · pino
+Debezium · Kafka (KRaft) · Docker · Nginx · Kubernetes (k3d) + KEDA · Prometheus · Grafana ·
+OpenTelemetry/Jaeger · pino
 
-<!-- Demo GIF (IMPLEMENTATION_PLAN.md, Phase 6): record with DEMO.md Part E, save as docs/img/demo.gif, then uncomment.
+<!-- Demo GIF (IMPLEMENTATION_PLAN.md, Phase 7): record with DEMO.md Part E, save as docs/img/demo.gif, then uncomment.
 ![The demo: chaos steps on the left, Grafana on the right](docs/img/demo.gif)
 -->
 
@@ -120,6 +122,11 @@ open http://localhost:3002                   # Grafana dashboard "Judge — Dist
 open http://localhost:16686                  # Jaeger traces
 npm test                                     # unit + integration (integration needs the stack)
 
+# optional: the workers on a local Kubernetes cluster (needs k3d + kubectl), KEDA scaling them
+scripts/k8s-up.sh v1                         # create the cluster, deploy workers as v1
+scripts/k8s-up.sh v2                         # rolling update to v2
+scripts/k8s-up.sh --down                     # back to Compose: docker compose up -d worker
+
 # the demo: short timings, then every chaos step + verification
 export COMPOSE_ENV_FILES=.env,.env.demo     # .env.demo alone if you have no .env
 docker compose up -d --scale api=3 --scale worker=4
@@ -141,10 +148,11 @@ If ports 5432/6379 are taken locally, set `POSTGRES_HOST_PORT`/`REDIS_HOST_PORT`
 | `--pids-limit` | `20` | stops fork-bombs |
 | `--network=none` | — | no outbound network from contestant code |
 | `--user=65534:65534` | non-root | lets the driver block `fork` with `RLIMIT_NPROC` (root ignores it) |
+| parent + child per test | — | a trusted parent runs each test in a fresh child Python and measures it from outside: contestant code can't fake its time, its output or see other tests (`ARCHITECTURE.md` §3.6 rule 4) |
 | `--read-only` + `--tmpfs /tmp` | `noexec,nosuid,16m` | contestant code can't write to or execute from disk |
-| per-test CPU limit | 1.5s CPU | a test is TLE if its measured CPU time (`getrusage`) is over the limit; `ITIMER_PROF` stops it at 1.2× |
-| per-test wall limit | 6s | stops code that sleeps or blocks (uses no CPU time) |
-| `RLIMIT_CPU` | whole run | the kernel kills code that disarms the per-test timer |
+| per-test CPU limit | 1.5s CPU | a test is TLE if the child's CPU time, from the kernel (`RUSAGE_CHILDREN`), is over the limit |
+| per-test wall limit | 6s | the parent kills a child that sleeps or blocks (uses no CPU time) |
+| `RLIMIT_CPU` | per test, 2s | set on the child before its code runs: the kernel stops it at 1.2× the limit (rounded up), whatever the code does |
 | outer `timeout` | 30s | whole-run wall-clock backstop |
 | `PYTHONHASHSEED=0` | fixed | deterministic hashing → deterministic dict/set iteration order across runs |
 
@@ -188,6 +196,7 @@ migrations/    numbered SQL files (claim_submission, commit_result, ...)
 infra/         nginx, redis + sentinel, kafka-connect (Debezium, JMX exporter),
                prometheus (scrape config, alerts), grafana (provisioned dashboard)
 scripts/       verify.ts, reset.ts, migrate.ts, benchmarks, chaos/ (one script per demo step + run-all.sh)
+k8s/          k3d workers: worker.yaml (Deployment, RBAC), keda.yaml, Prometheus pod scraping
 tests/         unit/ and integration/ (vitest)
 docs/          benchmarks.md (every measured number), architecture diagram, history.md
 ```

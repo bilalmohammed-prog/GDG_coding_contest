@@ -35,10 +35,11 @@ handles.
 - Solid arrows are the normal path of a submission, numbered ①–⑧ in order.
 - The dotted arrows ⑨ are the recovery path: the reconciler queries Postgres for submissions stuck in `PENDING`, or in `RUNNING` with an expired claim, and puts them back on the queue. "Stuck" means older than the lease (90 s, longer than any judge run) plus a 30 s grace period, so slow jobs are never re-queued.
 - "×N" means several identical replicas.
-- Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events.
+- Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events, **grey** = observability.
+- **Workers run in Docker Compose, or as Kubernetes pods on a local k3d cluster** (Phase 6). On Kubernetes, a new worker version is a rolling update, one pod at a time, each draining its jobs first, and KEDA scales the pods from 0 to 4 on the queue depth the reconciler reports to Prometheus (§3.6, Autoscaling; §7.3). Either way each submission gets one Docker sandbox, in which a trusted parent runs every test in a fresh child process and measures it from outside (§3.6 rule 4).
 - **Workers never talk to Kafka directly.** They write the result *and* the event to Postgres in one transaction. Debezium reads the committed event from Postgres's change log (the write-ahead log, WAL) and publishes it (§3.8).
 - **Debezium is only on the events path, never on the judging path.** If it's down, judging continues and only the leaderboard lags. §6.1 explains why it isn't used to feed the job queue.
-- Monitoring is left out to keep the diagram readable: every service sends metrics to Prometheus (Grafana dashboards) and traces to Jaeger (see §3.11).
+- Observability is on no judging path: every service sends metrics to Prometheus (Grafana dashboards) and traces to Jaeger (§3.11). Prometheus is on one control path, KEDA's scaling: if it (or the reconciler's gauge) is down, KEDA falls back to 4 workers after 3 failed checks.
 
 <details>
 <summary>Mermaid source (also in <code>docs/architecture.mmd</code>)</summary>
@@ -57,7 +58,8 @@ flowchart TB
     REC -. "⑨ query stale rows<br/>(old PENDING, lease + grace expired)" .-> PG
     REC -. "re-enqueue" .-> Q
 
-    Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
+    Q -- "④ pull job" --> W["Workers ×N<br/><i>Docker Compose containers, or<br/>Kubernetes pods (local k3d cluster)</i>"]
+    W -- "run" --> SB["Docker sandbox, one per submission<br/>trusted parent: CPU time, limits, checks<br/>→ fresh child process per test"]
     W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
     PG -- "⑦ change log (WAL)" --> DBZ["Debezium<br/>outbox connector<br/><i>Kafka Connect</i>"]
     DBZ -- "publish" --> K[["Kafka<br/>submission.judged"]]
@@ -67,14 +69,26 @@ flowchart TB
     LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
+    KEDA["Kubernetes (local k3d)<br/><i>rolling updates: one pod at a time<br/>KEDA: 0–4 pods on queue depth</i>"]
+    W -. "managed by" .- KEDA
+
+    subgraph OBS["Observability: watches everything, on no judging path"]
+        PROM["Prometheus<br/><i>scrapes every /metrics: Compose replicas<br/>via Docker, Kubernetes pods via the API server</i>"]
+        GRAF["Grafana<br/>demo dashboard"]
+        JAE["Jaeger<br/><i>one trace per submission:<br/>API → worker → outbox → Kafka → leaderboard</i>"]
+        PROM --> GRAF
+    end
+
     classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
     classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
+    classDef obs fill:#f1f5f9,stroke:#64748b,color:#1f1f1f
     class NG,API entry
     class PG,Q store
-    class W,REC,DBZ proc
+    class W,SB,REC,DBZ,KEDA proc
     class K,LS,AN,V events
+    class PROM,GRAF,JAE obs
 ```
 
 </details>
@@ -344,13 +358,16 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
 4. **Deterministic judging across nodes.**
    - Scores are opcode counts (`sys.settrace`), so they don't depend on hardware.
-   - Time limits use **CPU time** rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts from time-slicing or queueing. All tests run in one process, so the driver:
-     - **judges** each test by its measured CPU time (`ru_utime + ru_stime` from `getrusage` around the call) against the exact limit (`TEST_CPU_LIMIT_MS`, default 1.5 s: what the old 3 s wall-clock limit gave at `--cpus=0.5` on an idle machine);
-     - **stops** a test with `ITIMER_PROF` (user + system time, unlike `ITIMER_VIRTUAL`) at 1.2× the limit, re-firing every 0.5 s, so noise near the limit doesn't decide the verdict;
-     - **enforces** a whole-run budget with `RLIMIT_CPU`, because submitted code can catch or disarm the timer but can't raise the hard rlimit: the kernel kills it;
-     - **blocks fork** with `RLIMIT_NPROC = 0`, so work can't move into a child process that neither the CPU measurement nor the opcode counter sees. Root ignores `RLIMIT_NPROC`, so the sandbox runs as `--user=65534:65534`.
+   - Time limits use **CPU time** rather than wall-clock `SIGALRM`, so a busy node doesn't produce false time-limit verdicts from time-slicing or queueing.
+   - **Measured from outside the contestant's process** (Phase 6, `src/worker/driver.py.ts`). The sandbox runs a trusted parent, `driver.py`, which runs **each test in a fresh child `python`** and measures it from outside:
+     - **judges** each test by the kernel's CPU time for the child (`getrusage(RUSAGE_CHILDREN)` around its wait) against the exact limit (`TEST_CPU_LIMIT_MS`, default 1.5 s: what the old 3 s wall-clock limit gave at `--cpus=0.5` on an idle machine);
+     - **stops** a test with a per-test `RLIMIT_CPU` set on the child before it runs any code (`SIGXCPU` at 1.2× the limit, rounded up to a second, then `SIGKILL` a second later), so noise near the limit doesn't decide the verdict and submitted code can't raise or disarm it;
+     - **blocks fork** with `RLIMIT_NPROC = 0` on the child, so work can't move into a process the measurement doesn't see, and nothing survives a test. Root ignores `RLIMIT_NPROC`, so the sandbox runs as `--user=65534:65534`;
+     - **stops idle code** with a per-test wall-clock deadline in the parent (`TEST_WALL_LIMIT_MS`, default 6 s = 2 × the CPU limit ÷ the 0.5 CPU share), set high enough that it never decides a CPU-bound verdict.
 
-     - **stops idle code** with a per-test wall-clock limit (`ITIMER_REAL`, `TEST_WALL_LIMIT_MS`, default 6 s = 2 × the CPU limit ÷ the 0.5 CPU share). It is set high enough that it never decides a CPU-bound verdict; it only catches code that sleeps or blocks.
+     Only the parent knows the tests. The worker sends them on stdin (`docker run -i`, no tests file), and each child gets only its own test's arguments; expected answers never enter the sandbox (the worker checks outputs). Each child is a new interpreter (exec'd, not a fork, so it inherits no memory). After each test the parent kills the child's process group and wipes `/tmp`, `/dev/shm` and SysV IPC, so no state carries over. The parent is non-dumpable (`PR_SET_DUMPABLE = 0`): a child, running as the same user, can't open its `/proc/<pid>/fd`, `mem` or `environ`. A per-run nonce from the worker marks the parent's one result line, so a child that reaches the container's stdout another way can't forge it; any extra stdout line fails the run.
+
+     **The opcode count is still measured in the child**, because counting opcodes means tracing the interpreter that runs the code. The child is hardened, not tamper-proof: the tracer is installed before the contestant's code, keeps its state where an audit event guards it, and counts with an `itertools.count`. An audit hook (which can't be removed) refuses `sys.settrace`/`setprofile`, reaching frames (`sys._getframe`, `tb_frame`, `gi_frame`, `gc.get_objects`; `_getframe` fails with `ValueError`, which `namedtuple`, `enum` and `typing` already handle), replacing the tracer's or the hook's `__code__`/`__defaults__` (the hook itself is unreachable: no global name, and hooks can't be listed), `ctypes` and the CPython test modules, opening `/proc` and `/dev`, symlinks, `exec` and signals. Results carry a per-test token the child's code can't read, and a passing test that counted 0 opcodes is rejected. *Why this split, and what is still forgeable:* see "Out-of-process measurement" below.
 
      The container's `timeout` stays as the whole-run backstop.
 
@@ -359,9 +376,25 @@ Kafka is used where it fits: fan-out of result events (§3.7).
      **One sandbox per physical core, enforced at start-up** (`src/worker/capacity.ts`). Identical nodes aren't enough if a node runs more sandboxes than it has physical cores: sandboxes then share a core's hardware threads, and at 40 sandboxes on the 8-core laptop 7–10 of 500 submissions crossed the time limit (Phase 3). Each worker reads the physical cores from `/proc/cpuinfo` (distinct physical/core id pairs, not hardware threads; `NODE_PHYSICAL_CORES` overrides), asks the Docker daemon for the worker containers of its compose service on the machine, and ranks itself among them by container number. It starts only if `rank × WORKER_CONCURRENCY ≤ physical cores`. Ranking keeps the outcome stable: the lowest-numbered workers always fit, also after a restart, and only the workers beyond capacity refuse (scaling to 3 × 4 on 8 cores leaves 2 running). `WORKER_CONCURRENCY` defaults to 4. `ALLOW_CPU_OVERSUBSCRIPTION=1` starts anyway with a warning, for benchmarks that deliberately compare with earlier phases' 10 per worker.
    - The judge image is **pinned by digest**, because opcode counts can change between Python patch versions. The worker logs the image ID at start-up and, when `JUDGE_IMAGE_ID` is set, refuses to start with any other image.
 
+   **Out-of-process measurement: why, and what it prevents.** Before Phase 6 the driver ran the contestant's code in its own process, next to the opcode counter and the CPU timer. Submitted code could call `sys.settrace(None)` (0 opcodes, a perfect score for any correct answer), patch the timing functions or catch the timer (a slow solution passing the time limit), print a fake result, read the tests file (other tests' inputs), or leave a cache in `/tmp` for later tests. A parity-checked rewrite moved measurement out of the contestant's process: on the 751 distinct stored programs (`scripts/judge-corpus.ts`, `docs/benchmarks.md`), every verdict and score is unchanged. Opcode counts differ only where the old driver charged a one-time cost (a lazy `heapq` import, the ABC cache) to test 1; the child now preloads those, so each test is counted the same way. The price is one Python start per test (+33% sandbox time).
+
+   | Attack | Before | Now | Adversarial test (`tests/integration/sandbox.test.ts`) |
+   |---|---|---|---|
+   | Fake or dodge the time limit (patch timers, catch `SIGPROF`, ignore `SIGXCPU`) | Possible until the whole-run rlimit | **Closed**: the parent reads the kernel's CPU time; the per-test rlimit is set before the code runs | fake its CPU time; ignoring SIGXCPU |
+   | Print a fake result | Possible | **Closed**: children have no stdout; the result needs the run's nonce | print a fake result |
+   | Forge the child's result on its pipe | n/a | **Closed**: needs a per-test token the code can't read | forge its own result |
+   | Kill or signal the parent; write to its stdout through `/proc` | n/a | **Closed**: `os.kill` and `/proc` refused, parent non-dumpable; a dead parent never gives `ACCEPTED` (no result line → `RUNTIME_ERROR` or `InfraError`) | write to the container stdout, or signal the parent |
+   | Read other tests' inputs or expected outputs | Tests file readable | **Closed**: tests on the parent's stdin only, answers never in the sandbox | see other tests |
+   | Cache between tests (`/tmp`, `/dev/shm`, globals) | Possible | **Closed**: new process per test, files wiped (even locked directories) | carry state to the next test |
+   | Turn off the opcode counter | `sys.settrace(None)` | **Harder, not impossible**: settrace, frames, ctypes, `/proc/self/mem` refused by the audit hook | turn off the counter; reach the bootstrap frame; reach its own memory |
+
+   **What is still forgeable, and why.** The opcode count is produced inside the process that runs the code, and a CPython process can in principle rewrite its own memory: the audit hook closes the known routes, but Python's documentation says audit hooks are not a sandbox, and an unknown route (an interpreter bug, a C extension) would still let a correct solution claim a lower count. The gain is bounded by the per-test cap (1 point, an ideal solution's score), and every attempt so far is blocked by a test. Making the count tamper-proof would need a counter outside the process: hardware instruction counters (`perf_event_open`, blocked by Docker's seccomp profile, invariant #7), or ptrace single-stepping (far too slow and also needs extra capabilities).
+
+   *Interview line:* "I closed the timing exploit completely, by measuring CPU time and enforcing limits from a separate process with the kernel's numbers. The opcode score can't be fully moved out of process, because counting bytecode means tracing the interpreter that runs it, so I made it hard to forge, tested every attack I found, and capped what a successful forgery could win."
+
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
 
-**Autoscaling:** The number of workers scales with queue depth (KEDA `redis` scaler on Kubernetes, or a simple script with Docker Compose).
+**Autoscaling:** The number of workers scales with queue depth: KEDA's Prometheus scaler on Kubernetes (Phase 6, `k8s/keda.yaml`: 0–4 workers, threshold 4 jobs per worker, fallback 4), reading the reconciler's `queue_jobs` gauge for waiting + prioritized + active + delayed jobs. With Docker Compose, workers are scaled by hand (`--scale worker=N`). Counting active jobs keeps it from scaling to zero mid-job; reading BullMQ's counts instead of its Redis keys keeps it independent of BullMQ's key layout. The pod grace period exceeds the worker's own forced exit (container timeout + 15 s), so a scale-down drains jobs instead of killing them.
 
 ---
 
@@ -512,7 +545,7 @@ Step 1 alone could lose an event the consumer applied to the old key between sna
 
 **How the trace context travels (as built, Phase 5).** The API stores the submit request's W3C `traceparent` on the `submission_log` row (migration `0008`) and in the BullMQ job data. The worker continues the trace from the job, or from the row when the job carries none (one re-added by the reconciler, or lost in a Redis failover). `commit_result` copies the row's `traceparent` into `event_outbox`, still inside its one transaction and with its signature unchanged, and Debezium's outbox router puts it in the Kafka header `traceparent` (`table.fields.additional.placement`). Debezium itself emits no spans: Debezium's tracing would need OpenTelemetry inside Kafka Connect. Instead the leaderboard consumer adds an `outbox → kafka (debezium)` span from two real timestamps, the commit's `now()` (`judgedAt`) and the broker's append time (`LogAppendTime`), marked `span.reconstructed = true`. So the commit-to-Kafka lag shows where it happens. Automatic spans cover HTTP, Express, `pg` and ioredis, but only inside a submission's trace (`requireParentSpan`), so BullMQ's polling and the reconciler's queries don't flood Jaeger.
 
-**Metrics in Prometheus.** Every app service serves `/metrics` (`prom-client`). Prometheus finds replicas through Docker service discovery and labels each series with its container (`replica`). Kafka Connect exposes Debezium's `MilliSecondsBehindSource` through the JMX exporter agent, and `postgres_exporter` exposes the replication slot's position. Postgres and BullMQ state that no single worker sees (oldest `PENDING` age, queue depth, DLQ size) comes from the reconciler at scrape time. `claim_submission` returns `TAKEN_OVER` for a takeover (migration `0007`), so `lease_takeovers_total` counts real takeovers, not guesses.
+**Metrics in Prometheus.** Every app service serves `/metrics` (`prom-client`). Prometheus finds replicas through Docker service discovery and labels each series with its container (`replica`). Worker pods on the Phase 6 k3d cluster aren't reachable from the Compose network, so Prometheus discovers them through the Kubernetes API and scrapes them through the API server's pod proxy (`k8s/prometheus.yaml`, read-only RBAC), with the same `job` and `replica` labels plus the pod's `version`. Kafka Connect exposes Debezium's `MilliSecondsBehindSource` through the JMX exporter agent, and `postgres_exporter` exposes the replication slot's position. Postgres and BullMQ state that no single worker sees (oldest `PENDING` age, queue depth, DLQ size) comes from the reconciler at scrape time. `claim_submission` returns `TAKEN_OVER` for a takeover (migration `0007`), so `lease_takeovers_total` counts real takeovers, not guesses.
 
 ---
 
@@ -561,6 +594,17 @@ Each table follows a submission through one stage. "Result" is what the contesta
 | Contestant code: infinite loop, fork bomb, memory blow-up, network access | Hostile or buggy code | Sandbox limits: CPU-time limit, 30 s container timeout, `--memory`, `--pids-limit`, `--network=none`, read-only FS | Normal verdict (TLE / runtime error), worker unaffected |
 | Node overloaded | Code runs slower in wall-clock time | Time limits use CPU time; scores use opcode counts | Same verdict and score as on an idle node of the same type (verdicts near the limit can differ on unlike hardware, §3.6 rule 4) |
 | Worker node scaled down mid-job | `SIGTERM` | Graceful shutdown finishes running containers; anything left is covered by the lease + stall detection | No lost work |
+| Version skew: the API accepted a problem or language this worker doesn't know | Different versions run at once (below) | The worker throws `VersionSkew`, an `InfraError`: release the lease, BullMQ retries with backoff (5, 10, 20, 40 s), by when an up-to-date worker usually takes it (`src/worker/precheck.ts`) | Judged late, never a wrong verdict. With no up-to-date worker within the retries: `FAILED` / `SYSTEM_ERROR`, replayable from the DLQ once fixed |
+
+**Version skew.** The API and the workers are separate programs that don't update at the same moment, so for a while the API can know a problem (or language) that some worker doesn't. Common ways it happens:
+
+- **Deploy order:** the API is shipped before the workers.
+- **Rolling update:** old and new workers run side by side for a short time, and any of them can take a job.
+- **Forgotten worker:** one on another machine (`DEMO.md` Part F) never got updated.
+- **Rollback:** the workers are reverted to an older version because of some other bug, while the API still offers the new problem.
+- **Stale image:** a worker restarts from an old cached build.
+
+Updating the workers before the API prevents the first two for new problems (deploy the workers with `scripts/k8s-up.sh`, and update the API only once their rollout has finished), but it relies on everyone getting the order right. Before Phase 6 the worker committed `RUNTIME_ERROR: Unknown problemId`, a permanent verdict on code that may be correct. Now a mistake costs a delay, not a wrong verdict: during a deploy different versions run at once, so a worker doesn't blame the contestant for something it doesn't know about.
 
 ### 4.4 Events (Debezium, Kafka, leaderboard)
 
@@ -607,7 +651,8 @@ Each table follows a submission through one stage. "Result" is what the contesta
 - **Clients wedged by a Redis failover are restarted, not repaired.** Two ioredis/BullMQ reconnect races (§4) are handled by restarting the process. The fetch watchdog can only see the symptom (free slots, waiting jobs, no fetches), so an idle wedged worker stays wedged until jobs wait for 30 s; a client that ended exits at once, dropping that process's in-flight requests. Fixing the reconnect inside BullMQ/ioredis would be the real fix.
 - **A Sentinel failover can lose the last ~1 s of queue writes.** The reconciler recovers those jobs, but they're judged a few minutes late.
 - **Time-limit verdicts assume identical worker nodes.** CPU time still depends on core speed (1.12 s vs 1.74 s on the laptop's performance vs efficiency cores) and on hyper-threading contention. Submissions near the limit can get different verdicts on unlike machines, including the second demo machine (`DEMO.md` Part F). The same happens on one machine that runs more sandbox CPU than it has physical cores: with 4 workers × 10 sandboxes × 0.5 CPU on the 12-thread laptop, 10 of 500 submissions crossed the 1.5 s limit that they passed at 1–2 workers (`docs/benchmarks.md`, Phase 3). Workers now refuse to start beyond one sandbox per physical core (§3.6 rule 4), so this needs `ALLOW_CPU_OVERSUBSCRIPTION=1`. Mixed core types (the laptop's performance and efficiency cores) remain: the check counts cores, not their speed. Scores (opcode counts) are unaffected.
-- **Scores are measured in the contestant's own process.** The opcode counter and CPU measurement run in the same Python process and namespace as the submitted code, which can call `sys.settrace(None)` or patch the driver's modules. The 1-point cap per test limits the gain to an ideal solution's score, but a correct submission can still claim it. Fixing it means measuring from a separate process (Phase 6 stretch).
+- **The opcode count is harder to forge, not tamper-proof.** Since Phase 6, CPU time, time limits, results and test data are handled by a separate parent process (§3.6 rule 4). The opcode counter still runs in the contestant's process, because it traces the interpreter that runs the code. An audit hook blocks the known routes to it, but a route it doesn't know (an interpreter bug) would let a correct solution claim a lower count, capped at 1 point per test.
+- **Problems are code, not data.** Each problem is a TypeScript module (test cases plus output checking) built into both the API and the worker, so adding or changing one is a deploy: workers first, then the API (version skew, §4.3). Storing problems in the database would need the checkers to be data too (e.g. expected outputs or a checker image), a redesign outside the current scope.
 - **Debezium depends on a Postgres replication slot.** A long Debezium outage grows the slot's WAL on the Postgres volume, so it needs monitoring and a size cap. If the slot is lost, the leaderboard has to be rebuilt from `submissions`.
 
 ---
@@ -679,7 +724,7 @@ docker compose up -d --scale api=3 --scale worker=4
 | Vercel (API) | `api` ×3 behind `nginx` |
 | Upstash Redis | `redis-primary` + 2 replicas + 3 Sentinels |
 | Supabase Postgres | `postgres:16` with `wal_level=logical`, data on a named volume |
-| PM2 | Docker Compose `--scale` |
+| PM2 | Docker Compose `--scale`, or workers on a local k3d cluster with KEDA (Phase 6, §7.3) |
 | — (new) | `migrate` (one-shot: applies `migrations/`, then exits; `api` and `worker` wait for it) and `judge-image` (build-only: builds the sandbox image) |
 | — (new) | `kafka` (KRaft mode, no ZooKeeper), `kafka-connect` (Debezium), `leaderboard`, `reconciler`, `prometheus`, `grafana`, `jaeger` |
 
@@ -711,9 +756,9 @@ The change is small. Supabase code lives only in `src/supabase.ts` and the resul
 
 ### 7.3 Optional: a live public URL
 
-To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services.
+To get a link for the resume, run the **same `docker-compose.yml`** on one small cloud VM, with Nginx behind TLS (e.g. Caddy or Let's Encrypt). Local and deployed stay identical, which avoids the drift you'd get by mixing local code with managed services. **Deferred** (Phase 6). Going public needs more than TLS: an override that publishes only Caddy's ports (Docker's iptables rules bypass `ufw`), Nginx taking the client address from Caddy (otherwise every visitor shares one per-IP rate-limit bucket), and lower limits, since submissions are unauthenticated. Details in `IMPLEMENTATION_PLAN.md` Phase 6.
 
-**Stretch:** Kubernetes (kind / k3d) with KEDA autoscaling workers on Redis queue depth.
+**Stretch (Phase 6):** Kubernetes on a local single-node k3d cluster for the **workers only** (`k8s/worker.yaml`); everything else stays in Compose, reached over `judge-net`. Rolling worker updates under load, and KEDA scaling workers on queue depth to show the system survives worker churn. The node uses the host's Docker socket for sandboxes, a local-only choice. Kubernetes doesn't see the sandboxes, so the core cap stays with the worker's capacity check, which in a pod counts the worker pods on its node, draining ones included, and waits for drains instead of oversubscribing (§3.6 rule 4). Measured: `docs/benchmarks.md`, Phase 6.
 
 ---
 
@@ -753,4 +798,5 @@ The task-by-task plan, with exit criteria for each phase, is in [`IMPLEMENTATION
 | 3. Scale | Nginx + N APIs + N workers, distributed rate limiter, backpressure, scaling benchmark | Throughput scales with worker count; limits hold across replicas |
 | 4. Events | Kafka, Debezium outbox connector, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly |
 | 5. Operations & demo | Prometheus, Grafana, OTel tracing, structured logs, chaos suite, `verify` script, demo mode | The `DEMO.md` rehearsal passes; end-to-end trace for one submission |
-| 6. Stretch | Same compose file on one cloud VM; Kubernetes + KEDA | Public demo link; workers autoscale on queue depth |
+| 6. Stretch | Kubernetes (local k3d) + KEDA for the workers, out-of-process measurement; public URL and second machine deferred | Rolling worker update mid-load loses 0 submissions; workers scale on queue depth without losing jobs; same verdicts and scores after the driver rewrite |
+| 7. Demo recording | Full `npm run demo` recording and README GIF | The GIF is in the README; the recorded run's `verify` passes |

@@ -636,3 +636,195 @@ PASS (661 rehearsal rows + 10 created later by the test suite); Jaeger held 300 
 submit traces, **281** crossing api → worker → Debezium hop → leaderboard + analytics
 (the rest were in flight across the worker kill, the Redis failover or the Kafka stop);
 `npm test` 180/180, typecheck clean.
+
+## Phase 6 — Kubernetes: deploying new workers mid-load (2026-12-13)
+
+**Setup.** Workers on a local single-node k3d cluster (k3s v1.35.5, `k8s/worker.yaml`,
+`scripts/k8s-up.sh`), 4 pods × `WORKER_CONCURRENCY` 2 = the laptop's 8 physical cores;
+everything else in Compose (3 APIs, per-IP limit raised as in every load run since
+Phase 3). Each run is `scripts/bench-rollout.sh`: `load_test.py --rate 2 --duration 100`
+(200 judged submissions, ~77% of the 158 verdicts/min that 4 × 2 judged in Phase 3), and
+at +30 s a deploy. The load sends the same submissions in the same order every run, so
+runs compare like for like. Its slow cases (time limits, ~30 s each) fill all 8 sandboxes
+about 10 s after the deploy, which stalls commits for ~10 s **in the baseline too**.
+Times to verdict below are from the database (submit → commit); `load_test.py`'s own
+figure (p50 ~50 s) includes its polling delay.
+
+| 3 runs each, deploy at +30 s | Deploy took | Longest gap between commits | Commits in the 30 s after | p50 / p95 / max time to verdict | Last verdict | Lost / retried | `verify` |
+|---|---|---|---|---|---|---|---|
+| No deploy (baseline) | — | 10.6 / 10.6 / 10.7 s | 20 / 20 / 20 | 4.6–4.9 / 23.1 / 38.2–38.3 s | +101.5 s | 0 / 0 | pass ×3 |
+| Kubernetes rolling update | 44–53 s | 10.7 / 10.7 / **16.7** s | 20 / 20 / 19 | 5.4–6.9 / 23.0–25.1 / 38.2–**48.2** s | +101.5 s | 0 / 0 | pass ×3 |
+| Compose `up --force-recreate` | 2 s | 10.6 / 10.7 / 10.6 s | 20 / 20 / 20 | 4.7–5.0 / 23.1 / 38.2–38.4 s | +101.5 s | 0 / 0 | pass ×3 |
+
+**What it shows.** Both ways of deploying lose nothing. At +30 s the jobs in flight are
+short (under 1 s), so Compose stops all 4 workers, restarts them in 2 s and nothing is
+measurably affected. The rolling update was slightly *worse*: it runs at 6 of 8 sandboxes
+for ~50 s, because each new pod waits for the one it replaces to drain, and that stretch
+overlaps the slow cases. **Kubernetes isn't faster here.** What it adds is a one-command
+declarative rollout that drains each worker and, with the capacity check's Kubernetes
+mode, never runs more sandboxes than cores: in one rollout the 4 new pods waited 15 polls
+(~30 s) in total for drains, and each started as "worker 4 of 4".
+
+Not measured (decided to skip): a deploy while long jobs are running, where Compose would
+stop taking new jobs on all workers until the slowest one finishes (up to ~30 s) and a
+rolling update would keep 3 of 4 taking jobs. That's a hypothesis, not a result.
+
+### The hotfix rehearsal: v1 → v2 mid-load
+
+v1 = the worker before the version-skew fix (`e1e0a8c`), v2 = with it (`f003046`).
+`DEPLOY_VERSION=v2 scripts/bench-rollout.sh k8s`, same load:
+
+| | Result |
+|---|---|
+| Submissions | **200/200 DONE, 0 lost, 0 retried, `verify` pass** (all five checks) |
+| Judged by | v1: 76 (last commit 14:22:04), v2: 124 (first 14:21:31): both versions judged side by side for 33 s |
+| Rollout | 42 s; one pod at a time: v1 `Terminating` → `Completed` (drained, clean exit) while its v2 replacement sat `Running 0/1` (waiting for cores), then `1/1` |
+| Effect | longest gap 10.6 s, 20 commits in the 30 s after, p50 / p95 4.7 / 23.2 s: within the baseline's range |
+
+**The fix itself** (`tests/integration/versionSkew.test.ts`, a row and job for a problem
+the API knows but the worker doesn't, as a newer API would write): on **v1** the worker
+committed `DONE / RUNTIME_ERROR / Unknown problemId` in **238 ms**, a permanent wrong
+verdict; on **v2** the job is retried (`VersionSkew`, lease released, row left
+unjudged). Worker integration tests on v2: 24/24 (judge, sandbox, version skew).
+
+**Gap found (closed afterwards):** Prometheus found targets through Docker only, and pod
+addresses (10.42.x) aren't reachable from the Compose network, so during these runs the
+pod workers' metrics didn't reach Grafana; the evidence above is the database, the logs
+(`"version":"v2"` on every line) and `kubectl get pods -L version`. Prometheus now
+scrapes the pods through the API server (`k8s/prometheus.yaml`), and the dashboard has a
+Kubernetes row: jobs/sec by worker version, and pods by version against KEDA's target.
+
+### KEDA: workers scale on queue depth (`k8s/keda.yaml`, `scripts/bench-keda.sh`)
+
+KEDA 2.21.1, Prometheus scaler on the reconciler's `queue_jobs` (waiting + prioritized +
+active + delayed), 1 worker per 4 outstanding jobs, 0 to 4 workers (× 2 sandboxes),
+polling 5 s, cooldown 60 s, scale-down 1 pod per 15 s after a 30 s window. Every run
+starts from **0 workers**; one run each, 200 judged submissions.
+
+| Run | First worker Ready | 4 Ready | Last verdict | Back to 0 | Pods judging | Draining | Lost / retried | `verify` |
+|---|---|---|---|---|---|---|---|---|
+| Burst, 200 at once | +6 s | +11 s | +89.0 s (134.9 verdicts/min) | +149 s | 4 | 0 s | 0 / 0 | pass |
+| Constant 2/s for 100 s | +6 s | +16 s | +101.6 s | +165 s | 4 | 0 s | 0 / 0 | pass |
+| Burst, max forced 4 → 2 → 4 at +30 / +60 s | +11 s | +11 s | +93.1 s (128.4 verdicts/min) | +157 s | **6** | **18 s** | **0 / 0** | pass |
+
+- **Scale-up from zero is fast**: a worker is judging 6 s after the first submission, all
+  four after 11–16 s. Against Phase 3's 158 verdicts/min with 4 × 2 workers already
+  running, the burst ran at 135/min including that start-up.
+- **Natural load never removed a busy worker.** In both natural runs the queue stayed
+  high (at 2/s: 9 – 51 outstanding until the last seconds), so KEDA held 4 workers and
+  removed them only once idle. That's correct, but it doesn't test churn, hence the
+  forced run.
+- **Forced churn: busy workers drain, nothing is lost.** With the maximum lowered to 2 at
+  +30 s, two pods judging slow cases got `SIGTERM` at ~+33 s, kept going for up to ~26 s
+  (`Terminating` 1/1) while the other two carried on, and exited cleanly (`Completed`).
+  Back to 4 at +60 s: KEDA asked for 4 at +67 s (its 5 s polling), Ready at +70 s. Pods
+  holding sandboxes never exceeded 4. 0 retried or taken over: the drain, not the lease,
+  covered every job.
+- **Fallback** (`fallback.replicas: 4` when the metric is missing) is configured, not
+  tested here.
+
+## Phase 6 — Out-of-process measurement: parity check (2026-12-13)
+
+The driver now runs each test in a fresh child process, measured and limited by a trusted parent (`ARCHITECTURE.md` §3.6 rule 4). Opcode counts could change, so every distinct stored program was judged with the old and the new driver: `scripts/judge-corpus.ts run` (sandbox only: no submissions, no queue, 8 at a time), then `compare`.
+
+**Corpus:** 751 distinct `top-k-frequent` programs from `submission_log` (old driver: 442 ACCEPTED, 231 WRONG_ANSWER, 49 RUNTIME_ERROR, 29 TIME_LIMIT_EXCEEDED; an earlier version of this line gave counts that didn't sum to 751).
+
+| | Same verdict | Same score | Same opcode count | Median sandbox run |
+|---|---|---|---|---|
+| Old driver (in-process) | — | — | — | 2,293 ms |
+| First rewrite | 751/751 | 710/751 | 495/751 | 3,027 ms |
+| + preloaded modules | 751/751 | 751/751 | 495/751 | 3,130 ms |
+| **+ warmed ABC caches (final)** | **751/751** | **751/751** | **502/751** | **3,049 ms** |
+
+**What the first rewrite showed.** Fresh processes per test made every test pay for first-use work that the old driver paid once, on test 1:
+- `Counter.most_common` imports `heapq` on its first call: +4,783 opcodes, mostly import machinery (103 programs, 41 scores changed).
+- The first `isinstance(a_list, Mapping)` in a process runs `__subclasshook__` and caches the answer: +55 opcodes per test (146 programs).
+
+The child bootstrap now preloads the modules the old driver had loaded (plus `heapq`) and warms the ABC caches for the builtin types, before the contestant's code runs.
+
+**Final differences:** the 249 programs that differ all count *less*, by exactly the one-time cost the old driver charged to their first test (−55 for 142 programs, −4,887 for 42, −4,942 for 65), never per test. Scores are unchanged because the reference is far below those totals.
+
+**Cost:** one Python start per test (7 per submission): +756 ms median per submission (+33%) in sandbox time. Not on the throughput path's limit today (the 8 physical-core cap is), but noted.
+
+**Adversarial tests:** 12 in `tests/integration/sandbox.test.ts` ("out-of-process measurement"), one per attack in the §3.6 table, all passing; all 207 tests pass.
+
+**End to end on the k3d workers** (`scripts/k8s-up.sh v3`, then `scripts/bench-keda.sh 20`): 20/20 judged by 4 v3 pods scaled up from 0 (Ready at +14 s), last verdict at +41.7 s; 18 ACCEPTED, 2 WRONG_ANSWER (the workload's time-limit cases); 0 lost, 0 retried, `verify` PASS.
+
+## Phase 6 — Exit criteria, rerun on the final driver (2026-12-14)
+
+All runs after a reboot (stack restarted with `docker compose start`, k3d cluster recreated
+by `scripts/k8s-up.sh v3`), on the out-of-process driver. Workers start at **0**
+(KEDA), unlike the 2026-12-13 rollout runs, which started with 4 running.
+
+**Rolling update mid-load** (`DEPLOY_VERSION=v4 scripts/bench-rollout.sh k8s`, 200 at 2/s,
+deploy at +30 s; the deploy now also builds the image):
+
+| | 2026-12-13, old driver, 4 workers running (3 runs) | **2026-12-14, final driver, from 0 workers** |
+|---|---|---|
+| Lost / `verify` | 0 / pass ×3 | **0 / pass** (all five checks) |
+| Retried or taken over | 0 | **2** (lease takeovers, see below) |
+| Deploy took | 44–53 s | 44 s |
+| Longest gap between commits | 10.6–16.7 s | 10.6 s |
+| Time to verdict p50 / p95 / max (DB) | 5.4–6.9 / 23.0–25.1 / 38.2–48.2 s | **19.4 / 31.2 / 105.1 s** |
+| Last verdict | +101.5 s | +119.3 s (100.2 verdicts/min) |
+
+**KEDA with forced churn** (`SQUEEZE_AT=30 SQUEEZE_FOR=30 scripts/bench-keda.sh 200`):
+
+| | 2026-12-13, old driver | **2026-12-14, final driver** |
+|---|---|---|
+| 4 workers Ready | +11 s | +4 s |
+| Last verdict | +93.1 s (128.4 verdicts/min) | +109.9 s (**108.6** verdicts/min, −15%) |
+| Pods judging / seconds draining | 6 / 18 s | 6 / 23 s |
+| Lost / retried / `verify` | 0 / 0 / pass | **0 / 0 / pass** |
+| Back to 0 | +157 s | +171 s |
+
+**Tests:** `npm test` 209/209 (20 files), after two fixes found by this rerun (below).
+**Parity**, regenerated after the reboot cleared the first baseline: 751/751 same verdict
+and score; opcode differences unchanged (502 identical; the rest −55 / −4,887 / −4,942, the
+one-time costs the old driver charged to test 1).
+
+**What changed against the previous numbers, and why.**
+- **Throughput is lower: one Python start per test.** The sandbox takes +33% per submission
+  (parity run: median 2.29 → 2.94 s), so 4 × 2 sandboxes now judge ~100–109 verdicts/min
+  instead of ~128–158. The rollout's 2/s load (120/min) is now *above* capacity, so a queue
+  builds and time to verdict grows (p50 19.4 s). That is the price of the isolation; the
+  core cap, not the driver, is still the hard limit.
+- **Two lease takeovers in the rollout run.** Two submissions (+14 s and +16 s) were claimed
+  by one of the three pods KEDA had just started (+18 s); the rolling update stopped those
+  pods at +38–46 s. The claimant neither committed nor exported a span; BullMQ found the
+  jobs stalled at +71 s (a v3 pod got `LeaseHeld`), and v4 pods took them over when the
+  90 s lease ran out (+113 s) and judged them in 6.3 s and 2.3 s. One result each, `verify`
+  passed: the lease path (§4.3) did its job. The pods stopped committing while still
+  judging other jobs, and their logs went with them, so **the cause is not established**:
+  a follow-up run with pod logs captured is the way to find it.
+- **Bugs this rerun caught in the new driver** (both fixed, with tests):
+  - The audit hook refused `sys._getframe` with `RuntimeError` and any `__defaults__`
+    write, which broke `collections.namedtuple`, `enum`, `typing.NamedTuple` and
+    `import socket` (`RUNTIME_ERROR` for a correct program). Now `_getframe` fails with
+    `ValueError` (which those callers handle), and only the tracer and the hook are
+    protected; the hook is no longer reachable through `import __main__`. The corpus
+    hadn't caught it: none of the 751 programs uses them. The no-network integration
+    test did, once the k3d workers ran the new driver.
+  - `tests/integration/versionSkew.test.ts` waited 30 s for a first attempt; from 0
+    workers that takes ~34 s (KEDA start, then the pod's first Redis connections time out
+    once before connecting, ready 12 s after the capacity check). Now 90 s.
+
+**Follow-up run for the takeovers** (same day, `DEPLOY_VERSION=v6 scripts/bench-rollout.sh k8s`
+from 0 workers, every worker pod's log streamed to a file from its creation, plus
+Kubernetes events): **not reproduced**: 200/200, 0 lost, **0 retried or taken over**,
+`verify` pass. No pod got `SIGTERM` before its worker was `ready`, and the code registers
+the `SIGTERM` handler in the same synchronous pass that creates the BullMQ worker, so a
+pod can't claim a job before it has one. The takeovers stay an open item.
+
+What the logs did show: **every DNS lookup inside a pod took 4–12 s.** The laptop had just
+joined a network that hands out a search domain, the k3d node passed it into the pods'
+`resolv.conf` after the cluster domains, and with `ndots:5` a bare name like `sentinel-1`
+is tried there (the router answers only after a timeout) before the bare name. Node
+resolves 4 names at a time, so lookups queue in 4 s steps. Effects: every pod spent 12 s
+between its capacity check and `ready` (while its metrics port, and so Kubernetes'
+readiness, was already up), Redis clients logged `connect ETIMEDOUT`, and the run was slow
+(66.5 verdicts/min, p50 84.5 s), so **its timing numbers don't measure the design.** Fix
+not applied (outside this run's scope): `dnsConfig: { options: [{ name: ndots, value: "1" }] }`
+in `k8s/worker.yaml`, so bare names resolve first; and readiness should wait for the
+worker's `ready`, not just the metrics port.
+

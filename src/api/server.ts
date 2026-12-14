@@ -11,7 +11,7 @@ import { getLogger } from '../shared/logger.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { currentTraceparent } from '../shared/tracing.js';
 import { createRateLimiter, loadRateLimitScript } from './rateLimit.js';
-import { PROBLEM_REGISTRY } from '../problems/index.js';
+import { PROBLEM_REGISTRY, SUPPORTED_LANGUAGES } from '../problems/index.js';
 
 initMetrics('api');
 const log = getLogger('api');
@@ -68,7 +68,6 @@ app.use(express.json({ limit: '64kb' }));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
-const SUPPORTED_LANGUAGES = new Set(['python']);
 
 type SubmitBody = { code?: unknown; language?: unknown; problemId?: unknown; user_id?: unknown };
 

@@ -10,7 +10,7 @@ import os from 'node:os';
 import util from 'node:util';
 import { DelayedError, Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { Job } from 'bullmq';
-import { getProblem, PROBLEM_REGISTRY } from '../problems/index.js';
+import { PROBLEM_REGISTRY, SUPPORTED_LANGUAGES } from '../problems/index.js';
 import { config } from '../shared/config.js';
 import { db } from '../shared/db.js';
 import type { SubmissionJob } from '../shared/queue.js';
@@ -19,9 +19,10 @@ import type { Logger } from '../shared/logger.js';
 import { initMetrics, startMetricsServer, workerMetrics } from '../shared/metrics.js';
 import { createRedis, describeRedis } from '../shared/redis.js';
 import { contextFromTraceparent, SpanKind, withSpan } from '../shared/tracing.js';
-import { checkCapacity, countWorkersOnNode, detectPhysicalCores } from './capacity.js';
+import { checkCapacity, countWorkersOnNode, detectPhysicalCores, listWorkerPods, rankWorkerPods, waitForCapacity } from './capacity.js';
 import { InfraError, LeaseHeld } from './errors.js';
 import { FetchWatchdog, startFetchWatchdog } from './fetchWatchdog.js';
+import { checkJudgeable } from './precheck.js';
 import { judgeSubmission } from './judge.js';
 import type { JudgeResult } from './judge.js';
 
@@ -66,10 +67,30 @@ async function checkNodeCapacity(): Promise<void> {
   const { cores, source: coreSource } = config.nodePhysicalCores > 0
     ? { cores: config.nodePhysicalCores, source: 'NODE_PHYSICAL_CORES' }
     : await detectPhysicalCores();
-  const { workers, rank, source: workerSource } = await countWorkersOnNode();
-  const result = checkCapacity({
-    workers, rank, concurrency: config.workerConcurrency, cores, allowOversubscription: config.allowCpuOversubscription,
+  const check = (r: { workers: number; rank: number }) => checkCapacity({
+    workers: r.workers, rank: r.rank, concurrency: config.workerConcurrency, cores, allowOversubscription: config.allowCpuOversubscription,
   });
+  let result;
+  let workerSource;
+  if (config.podName) {
+    // Kubernetes: count worker pods on this node, draining ones included, and wait for
+    // drains to finish rather than oversubscribe (capacity.ts). Until this passes the
+    // metrics port isn't open, so the pod isn't Ready and a rolling update holds.
+    workerSource = `pods ${config.workerPodSelector} on node ${config.nodeName || '(any)'}`;
+    ({ result } = await waitForCapacity({
+      count: async () => rankWorkerPods(await listWorkerPods({
+        namespace: config.podNamespace, nodeName: config.nodeName, selector: config.workerPodSelector,
+      }), config.podName),
+      check,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      now: () => Date.now(),
+      onWait: (r, c) => log.info(`waiting for ${r.draining} draining worker pod(s): ${c.message}`),
+    }, { maxWaitMs: (config.containerTimeoutSeconds + LEASE_MARGIN_SECONDS + 10) * 1000, pollMs: 2_000 }));
+  } else {
+    const counted = await countWorkersOnNode();
+    workerSource = counted.source;
+    result = check(counted);
+  }
   const detail = `(cores: ${coreSource}; workers: ${workerSource})`;
   if (!result.ok) {
     log.fatal(`refusing to start: ${result.message} ${detail}`);
@@ -109,17 +130,6 @@ async function loadSubmission(id: string): Promise<SubmissionRow> {
   return row;
 }
 
-// Contestant-facing failures that need no sandbox: a verdict, committed once.
-function precheck(row: SubmissionRow): JudgeResult | null {
-  if (row.language !== 'python') {
-    return { status: 'RUNTIME_ERROR', output: '', error: `Unsupported language: ${row.language}`, instructions: 0, score: 0 };
-  }
-  if (!PROBLEM_REGISTRY[row.problem_id]) {
-    return { status: 'RUNTIME_ERROR', output: '', error: `Unknown problemId: ${row.problem_id}`, instructions: 0, score: 0 };
-  }
-  return null;
-}
-
 async function processSubmission(id: string, jlog: Logger): Promise<ProcessResult> {
   // A DB error here propagates: nothing is claimed yet, BullMQ retries.
   const status = await claim(id);
@@ -150,17 +160,15 @@ async function processSubmission(id: string, jlog: Logger): Promise<ProcessResul
   // the retry can claim at once instead of waiting for the lease to expire.
   try {
     const row = await loadSubmission(id);
-    let result = precheck(row);
-    if (!result) {
-      const endJudge = metrics.judgeDuration.startTimer();
-      const problem = getProblem(row.problem_id);
-      result = await withSpan('sandbox run', { attributes: { 'judge.problem': row.problem_id } }, async (span) => {
-        const r = await judgeSubmission({ submissionId: id, code: row.code, problem });
-        span.setAttributes({ 'judge.verdict': r.status, 'judge.score': r.score, 'judge.instructions': r.instructions });
-        return r;
-      });
-      endJudge();
-    }
+    // Unknown problem or language: version skew, retried (precheck.ts), never a verdict.
+    const problem = checkJudgeable(row, PROBLEM_REGISTRY, SUPPORTED_LANGUAGES);
+    const endJudge = metrics.judgeDuration.startTimer();
+    const result = await withSpan('sandbox run', { attributes: { 'judge.problem': row.problem_id } }, async (span) => {
+      const r = await judgeSubmission({ submissionId: id, code: row.code, problem });
+      span.setAttributes({ 'judge.verdict': r.status, 'judge.score': r.score, 'judge.instructions': r.instructions });
+      return r;
+    });
+    endJudge();
 
     const { rows } = await db.query<{ committed: boolean }>(
       'SELECT commit_result($1, $2, $3, $4, $5) AS committed',

@@ -1,13 +1,14 @@
 // Runs one submission in a Docker sandbox and scores it. No database access:
 // claiming and committing are the caller's job (src/worker/worker.ts).
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import util from 'node:util';
 import type { ProblemModule } from '../problems/types.js';
 import { config } from '../shared/config.js';
 import { getLogger } from '../shared/logger.js';
-import { buildDriverScript } from './driver.py.js';
+import { buildChildScript, buildParentScript, SANDBOX_PATHS } from './driver.py.js';
 import { InfraError } from './errors.js';
 
 const execFilePromise = util.promisify(execFile);
@@ -33,9 +34,12 @@ export type DriverTestResult =
   | { ok: false; error: string; instructions: number };
 
 // ------------------------------------------------------------
-// Sandbox flags. ONE container for the whole submission; all
-// test cases run inside it, in-process, driven by driver.py.
+// Sandbox flags. ONE container for the whole submission; driver.py (the trusted
+// parent) runs each test case in its own child process (src/worker/driver.py.ts).
 // These flags are an invariant (CLAUDE.md #7): never weaken them.
+//
+// `-i`: the tests and the run's nonce go in on stdin, so they are never in a file
+// a test process could read.
 //
 // The command is wrapped in `sh` so that Python's exit status comes back as the
 // last stderr line (EXIT_MARKER) and the container itself exits 0. A non-zero
@@ -46,8 +50,10 @@ export type DriverTestResult =
 export const EXIT_MARKER = '__JUDGE_EXIT=';
 
 export function buildDockerArgs(opts: {
+  /** Host paths of the three scripts (same path on host and worker: JOB_DIR). */
+  driverPath: string;
+  childPath: string;
   solutionPath: string;
-  testsPath: string;
   image: string;
   containerTimeoutSeconds: number;
   /** Local benchmarks only (SANDBOX_CPUSET): restricts which CPUs the sandbox may use. */
@@ -60,7 +66,7 @@ export function buildDockerArgs(opts: {
     throw new Error(`containerTimeoutSeconds must be a positive integer, got ${opts.containerTimeoutSeconds}`);
   }
   return [
-    'run', '--rm',
+    'run', '--rm', '-i',
     '--memory=128m',
     '--cpus=0.5',
     '--pids-limit=20',
@@ -71,11 +77,12 @@ export function buildDockerArgs(opts: {
     ...(opts.cpuset ? [`--cpuset-cpus=${opts.cpuset}`] : []),
     '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
     '-e', 'PYTHONHASHSEED=0',
-    '-v', `${opts.solutionPath}:/app/driver.py:ro`,
-    '-v', `${opts.testsPath}:/app/tests.json:ro`,
+    '-v', `${opts.driverPath}:${SANDBOX_PATHS.driver}:ro`,
+    '-v', `${opts.childPath}:${SANDBOX_PATHS.child}:ro`,
+    '-v', `${opts.solutionPath}:${SANDBOX_PATHS.solution}:ro`,
     opts.image,
     'sh', '-c',
-    `timeout ${opts.containerTimeoutSeconds}s python /app/driver.py; echo "${EXIT_MARKER}$?" >&2`,
+    `timeout ${opts.containerTimeoutSeconds}s python ${SANDBOX_PATHS.driver}; echo "${EXIT_MARKER}$?" >&2`,
   ];
 }
 
@@ -208,13 +215,37 @@ export function scoreDriverResults(
 
 const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 
-async function runDocker(args: string[]): Promise<SandboxRun> {
+// `input` goes to the sandbox's stdin (the tests and the nonce, `docker run -i`).
+async function runDocker(args: string[], input: string): Promise<SandboxRun> {
   try {
-    const { stdout, stderr } = await execFilePromise('docker', args, { maxBuffer: MAX_OUTPUT_BYTES });
+    const pending = execFilePromise('docker', args, { maxBuffer: MAX_OUTPUT_BYTES });
+    // The sandbox may exit before reading all of it; that's the run's outcome, not an error here.
+    pending.child.stdin?.on('error', () => undefined);
+    pending.child.stdin?.end(input);
+    const { stdout, stderr } = await pending;
     return { ok: true, stdout, stderr };
   } catch (error) {
     return { ok: false, error: error as Extract<SandboxRun, { ok: false }>['error'] };
   }
+}
+
+// The driver's result: the one stdout line carrying this run's nonce. The driver prints
+// nothing else and the test processes' stdout is /dev/null, so any other output means
+// something wrote to the container's stdout (a test process reaching it through /proc):
+// the run fails rather than trusting either line. Returns null when malformed.
+export function parseDriverOutput(stdout: string, nonce: string): DriverTestResult[] | null {
+  const lines = stdout.split('\n').filter((l) => l.trim() !== '');
+  if (lines.length !== 1) return null;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(lines[0]!);
+  } catch {
+    return null;
+  }
+  if (typeof doc !== 'object' || doc === null) return null;
+  const { nonce: got, results } = doc as { nonce?: unknown; results?: unknown };
+  if (got !== nonce || !Array.isArray(results)) return null;
+  return results as DriverTestResult[];
 }
 
 // Judge one submission: a pure function of (code, problem) apart from the sandbox.
@@ -222,45 +253,46 @@ async function runDocker(args: string[]): Promise<SandboxRun> {
 // the judge itself fails (disk, Docker), so the caller can release and retry.
 export async function judgeSubmission(
   sub: { submissionId: string; code: string; problem: ProblemModule },
-  run: (args: string[]) => Promise<SandboxRun> = runDocker,
+  run: (args: string[], input: string) => Promise<SandboxRun> = runDocker,
 ): Promise<JudgeResult> {
   const jobDir = path.join(config.jobDir, `job_${sub.submissionId}`);
-  const solutionPath = path.join(jobDir, 'driver.py');
-  const testsPath = path.join(jobDir, 'tests.json');
+  const driverPath = path.join(jobDir, 'driver.py');
+  const childPath = path.join(jobDir, 'child.py');
+  const solutionPath = path.join(jobDir, 'solution.py');
+  // Marks the driver's real result line; no test process ever sees it.
+  const nonce = randomBytes(16).toString('hex');
 
   try {
     try {
       await fs.mkdir(jobDir, { recursive: true });
-      await fs.writeFile(solutionPath, buildDriverScript(sub.code, sub.problem.entryFunctionName, {
+      await fs.writeFile(driverPath, buildParentScript({
         testCpuLimitMs: config.testCpuLimitMs,
         testWallLimitMs: config.testWallLimitMs,
-        testCount: sub.problem.testCases.length,
       }));
-      await fs.writeFile(testsPath, JSON.stringify(sub.problem.testCases));
+      await fs.writeFile(childPath, buildChildScript(sub.problem.entryFunctionName));
+      await fs.writeFile(solutionPath, sub.code);
     } catch (err) {
       throw new InfraError(`Could not write job files to ${jobDir}: ${(err as Error).message}`, { cause: err });
     }
 
     const outcome = classifySandboxRun(
       await run(buildDockerArgs({
+        driverPath,
+        childPath,
         solutionPath,
-        testsPath,
         image: config.judgeImage,
         containerTimeoutSeconds: config.containerTimeoutSeconds,
         cpuset: config.sandboxCpuset,
-      })),
+      }), JSON.stringify({ nonce, tests: sub.problem.testCases })),
       config.containerTimeoutSeconds,
     );
     if (outcome.kind === 'verdict') {
       return { status: outcome.status, output: '', error: outcome.error, instructions: 0, score: 0 };
     }
 
-    let driverResults: DriverTestResult[];
-    try {
-      driverResults = JSON.parse(outcome.stdout.trim());
-      if (!Array.isArray(driverResults)) throw new Error('Driver output must be a JSON array');
-    } catch (err) {
-      return { status: 'RUNTIME_ERROR', output: '', error: `Malformed driver output: ${(err as Error).message}`, instructions: 0, score: 0 };
+    const driverResults = parseDriverOutput(outcome.stdout, nonce);
+    if (!driverResults) {
+      return { status: 'RUNTIME_ERROR', output: '', error: 'Malformed driver output (no single result line with this run\'s nonce)', instructions: 0, score: 0 };
     }
 
     return { output: '', ...scoreDriverResults(sub.problem, driverResults, config.testCpuLimitMs) };

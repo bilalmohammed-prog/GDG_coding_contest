@@ -11,7 +11,8 @@ flowchart TB
     REC -. "⑨ query stale rows<br/>(old PENDING, lease + grace expired)" .-> PG
     REC -. "re-enqueue" .-> Q
 
-    Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
+    Q -- "④ pull job" --> W["Workers ×N<br/><i>Docker Compose containers, or<br/>Kubernetes pods (local k3d cluster)</i>"]
+    W -- "run" --> SB["Docker sandbox, one per submission<br/>trusted parent: CPU time, limits, checks<br/>→ fresh child process per test"]
     W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
     PG -- "⑦ change log (WAL)" --> DBZ["Debezium<br/>outbox connector<br/><i>Kafka Connect</i>"]
     DBZ -- "publish" --> K[["Kafka<br/>submission.judged"]]
@@ -21,8 +22,11 @@ flowchart TB
     LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
-    subgraph OBS["Observability: watches everything, on no path"]
-        PROM["Prometheus<br/><i>scrapes every service's /metrics;<br/>finds replicas via Docker</i>"]
+    KEDA["Kubernetes (local k3d)<br/><i>rolling updates: one pod at a time<br/>KEDA: 0–4 pods on queue depth</i>"]
+    W -. "managed by" .- KEDA
+
+    subgraph OBS["Observability: watches everything, on no judging path"]
+        PROM["Prometheus<br/><i>scrapes every /metrics: Compose replicas<br/>via Docker, Kubernetes pods via the API server</i>"]
         GRAF["Grafana<br/>demo dashboard"]
         JAE["Jaeger<br/><i>one trace per submission:<br/>API → worker → outbox → Kafka → leaderboard</i>"]
         PROM --> GRAF
@@ -32,9 +36,9 @@ flowchart TB
     classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
+    classDef obs fill:#f1f5f9,stroke:#64748b,color:#1f1f1f
     class NG,API entry
     class PG,Q store
-    class W,REC,DBZ proc
+    class W,SB,REC,DBZ,KEDA proc
     class K,LS,AN,V events
-    classDef obs fill:#f1f5f9,stroke:#64748b,color:#1f1f1f
     class PROM,GRAF,JAE obs

@@ -187,7 +187,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `ALLOW_CPU_OVERSUBSCRIPTION` | `0` | `${ALLOW_CPU_OVERSUBSCRIPTION:-0}` | **Benchmarks only.** Start even with more sandboxes than physical cores (warns). Needed to repeat the Phase 0–3 runs at 10 per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
 | `FETCH_STALL_SECONDS` | `30` | | Fetch watchdog: a worker with a free slot that starts no job for this long while jobs wait exits, and Docker restarts it (Redis-failover wedge, `src/worker/fetchWatchdog.ts`). `0` turns it off |
-| `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
+| `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit. The sandbox's parent measures each test's child process (`RUSAGE_CHILDREN`) and sets its `RLIMIT_CPU` to 1.2× this, rounded up to a second |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
 | `JUDGE_IMAGE` | `contest-judge` | | Sandbox image name |
@@ -283,6 +283,17 @@ npm run bench:ratelimit                                      # limiter cost per 
 # cleans up and restores the stack on exit. Prints the submission count first.
 scripts/bench-submit.sh S5 nginx 3 on 200 3                  # label, direct|nginx, APIs, limiter on|off, n, runs
 docker compose logs -f reconciler sentinel-1     # recovery and failover events
+
+# Kubernetes (Phase 6): workers on a local k3d cluster (needs k3d + kubectl), the rest in Compose
+docker compose build worker && scripts/k8s-up.sh v1   # create cluster, stop Compose workers, deploy v1
+scripts/k8s-up.sh v2                                   # rolling update to v2 (build first)
+kubectl get pods -L version -w                         # watch it
+kubectl logs -l app=judge-worker -f --prefix           # worker logs ("version" on every line)
+SQUEEZE_AT=30 scripts/bench-keda.sh 200                # KEDA: burst from 0 workers, max 4 -> 2 -> 4 mid-load
+# Prometheus scrapes the pods through the API server; k8s-up.sh writes infra/prometheus/k8s/
+# (git-ignored: scrape config, token, CA) and reloads Prometheus. Grafana: Kubernetes row.
+scripts/bench-rollout.sh none|k8s|compose              # 200 judged, deploy at +30 s (docs/benchmarks.md)
+scripts/k8s-up.sh --down && docker compose up -d worker   # back to Compose workers
 
 # Chaos (Phase 2), each while a load test runs; then `npm run verify`
 scripts/chaos/kill-worker.sh [replica=1] [restart_after=5]   # prints recovery time

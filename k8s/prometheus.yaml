@@ -1,0 +1,43 @@
+# Lets the Compose Prometheus scrape the worker pods (Phase 6). Pod addresses (10.42.x)
+# aren't reachable from judge-net, but the API server is (k3d-judge-server-0:6443), and
+# it can forward a request to a pod's port: Prometheus discovers the pods and scrapes
+# /api/v1/namespaces/default/pods/<pod>:9100/proxy/metrics through it
+# (k8s/prometheus-scrape.yml). Read-only: list and watch pods, and the pod proxy.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-scraper
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-scraper
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/proxy]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-scraper
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-scraper
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prometheus-scraper
+---
+# A token for it, kept by the cluster. scripts/k8s-up.sh copies it (and the cluster CA)
+# into infra/prometheus/k8s/, which is git-ignored, and the cluster dies with it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: prometheus-scraper-token
+  annotations:
+    kubernetes.io/service-account.name: prometheus-scraper
+type: kubernetes.io/service-account-token

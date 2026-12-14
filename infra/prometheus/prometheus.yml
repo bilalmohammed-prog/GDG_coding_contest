@@ -12,6 +12,12 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+# Worker pods on the local k3d cluster (Phase 6), scraped through its API server.
+# scripts/k8s-up.sh writes k8s/*.yml (from k8s/prometheus-scrape.yml) and reloads;
+# without a cluster the glob matches nothing.
+scrape_config_files:
+  - /etc/prometheus/k8s/*.yml
+
 scrape_configs:
   - job_name: prometheus
     static_configs:

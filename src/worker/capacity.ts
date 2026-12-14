@@ -90,3 +90,98 @@ export function checkCapacity(opts: { workers: number; rank: number; concurrency
   }
   return { ok: false, sandboxes, message: `${summary}: more sandboxes than physical cores, so verdicts near the time limit would depend on load. ${advice}, or set ALLOW_CPU_OVERSUBSCRIPTION=1 for a benchmark.` };
 }
+
+// ---------------------------------------------------------------------------
+// Kubernetes (Phase 6): the same rule, counting worker pods on this node.
+//
+// A pod being deleted (rolling update, scale-down) keeps judging its running jobs until
+// they finish (graceful shutdown), but Kubernetes starts its replacement at once. So a
+// draining pod still holds sandboxes and must be counted, and ranked first: it was there
+// before. Its replacement then ranks last and waits for the drain (waitForCapacity)
+// instead of oversubscribing the cores. Single-node cluster: this node = this machine.
+
+export type WorkerPod = {
+  name: string;
+  createdAt: string; // RFC 3339, sorts as text
+  terminating: boolean; // deletionTimestamp set: draining
+  phase: string; // Pending, Running, Succeeded, Failed, Unknown
+};
+
+export type PodRank = { workers: number; rank: number; draining: number };
+
+// Pods that hold or will hold sandboxes: every pod not yet finished. Draining pods
+// first, then by creation time (name breaks ties), so the oldest pods always fit.
+export function rankWorkerPods(pods: readonly WorkerPod[], self: string): PodRank {
+  const live = pods.filter((p) => p.phase !== 'Succeeded' && p.phase !== 'Failed');
+  live.sort((a, b) =>
+    Number(b.terminating) - Number(a.terminating) || a.createdAt.localeCompare(b.createdAt) || a.name.localeCompare(b.name));
+  const index = live.findIndex((p) => p.name === self);
+  const workers = Math.max(1, live.length);
+  return {
+    workers,
+    // Not listed yet (the API can lag a new pod): count it last.
+    rank: index === -1 ? workers + 1 : index + 1,
+    draining: live.filter((p) => p.terminating && p.name !== self).length,
+  };
+}
+
+type PodList = {
+  items: { metadata: { name: string; creationTimestamp: string; deletionTimestamp?: string }; status?: { phase?: string } }[];
+};
+
+const SA_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
+
+// GET pods from the API server with the pod's service account (read-only RBAC in
+// k8s/worker.yaml). Plain https: one call at start-up doesn't need a client library.
+export async function listWorkerPods(opts: { namespace: string; nodeName: string; selector: string }): Promise<WorkerPod[]> {
+  const https = await import('node:https');
+  const [token, ca] = await Promise.all([readFile(`${SA_DIR}/token`, 'utf8'), readFile(`${SA_DIR}/ca.crt`, 'utf8')]);
+  const host = process.env['KUBERNETES_SERVICE_HOST'];
+  const port = process.env['KUBERNETES_SERVICE_PORT'] ?? '443';
+  if (!host) throw new Error('KUBERNETES_SERVICE_HOST is not set: not running in a pod');
+  const query = new URLSearchParams({ labelSelector: opts.selector });
+  if (opts.nodeName) query.set('fieldSelector', `spec.nodeName=${opts.nodeName}`);
+  const body = await new Promise<string>((resolve, reject) => {
+    const req = https.request({
+      host, port, ca, method: 'GET', timeout: 10_000,
+      path: `/api/v1/namespaces/${encodeURIComponent(opts.namespace)}/pods?${query.toString()}`,
+      headers: { Authorization: `Bearer ${token.trim()}`, Accept: 'application/json' },
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { data += chunk; });
+      res.on('end', () => (res.statusCode === 200 ? resolve(data) : reject(new Error(`pod list: HTTP ${res.statusCode}: ${data.slice(0, 200)}`))));
+    });
+    req.on('timeout', () => req.destroy(new Error('pod list: timed out')));
+    req.on('error', reject);
+    req.end();
+  });
+  return (JSON.parse(body) as PodList).items.map((p) => ({
+    name: p.metadata.name,
+    createdAt: p.metadata.creationTimestamp,
+    terminating: p.metadata.deletionTimestamp !== undefined,
+    phase: p.status?.phase ?? 'Pending',
+  }));
+}
+
+export type WaitDeps = {
+  count: () => Promise<PodRank>;
+  check: (r: PodRank) => CapacityCheck;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+  onWait: (r: PodRank, c: CapacityCheck) => void;
+};
+
+// Over capacity because pods are still draining: wait for them, up to `maxWaitMs` (the
+// longest drain: a worker force-exits after CONTAINER_TIMEOUT_SECONDS + 15 s). Over
+// capacity with nothing draining: no amount of waiting helps, refuse at once.
+export async function waitForCapacity(deps: WaitDeps, opts: { maxWaitMs: number; pollMs: number }): Promise<{ rank: PodRank; result: CapacityCheck }> {
+  const deadline = deps.now() + opts.maxWaitMs;
+  for (;;) {
+    const rank = await deps.count();
+    const result = deps.check(rank);
+    if (result.ok || rank.draining === 0 || deps.now() >= deadline) return { rank, result };
+    deps.onWait(rank, result);
+    await deps.sleep(opts.pollMs);
+  }
+}
