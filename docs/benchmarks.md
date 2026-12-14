@@ -828,3 +828,51 @@ not applied (outside this run's scope): `dnsConfig: { options: [{ name: ndots, v
 in `k8s/worker.yaml`, so bare names resolve first; and readiness should wait for the
 worker's `ready`, not just the metrics port.
 
+## After Phase 6 — Pod DNS and readiness fix (2026-12-14, branch `fix-k8s-pod-dns`)
+
+**Cause.** The k3d node passes the host's `resolv.conf` search domains into the pods,
+after the cluster ones (`search default.svc.cluster.local svc.cluster.local cluster.local
+VITCHOSDNS`, `ndots:5`). A dotless name (`sentinel-1`, `postgres`) is tried with each
+search domain before the bare name; the network's domain is forwarded to the router, which
+answers only after a timeout. Separately, the readiness probe was the metrics port, which
+opens before BullMQ has connected to Redis.
+
+**Checked before choosing a fix** (one pod per variant, lookups one at a time, glibc):
+
+| Pod DNS setup | `sentinel-1` / `sentinel-2` / `redis-primary` / `postgres` |
+|---|---|
+| Default (`ClusterFirst`, inherits the network's search domain) | 4,006 / 4,003 / 4,003 / 4,002 ms |
+| `dnsConfig` `ndots: 1` | 4,006 / 4,004 / 4,003 / 4,002 ms: **no effect** (a dotless name has fewer dots than any `ndots` ≥ 1) |
+| `dnsConfig` `ndots: 0` | 4 / 1 / 0 / 1 ms, but cluster names like `kubernetes.default` would go upstream first |
+| Trailing dot (`sentinel-1.`) | 5 / 1 / 1 / 0 ms, but Sentinel hands out the primary as plain `redis-primary` |
+| **`dnsPolicy: None`, cluster search domains only (chosen)** | **3 / 2 / 0 / 1 ms** |
+
+**Fix.** `k8s/worker.yaml`: `dnsPolicy: None` with the cluster DNS (its IP read from the
+`kube-dns` service by `scripts/k8s-up.sh`) and the cluster search domains only. Readiness
+is `GET /ready` on the metrics port: 200 from BullMQ's `ready` until shutdown starts
+(`src/worker/worker.ts`, `src/shared/metrics.ts`, unit-tested).
+
+| | Before | After |
+|---|---|---|
+| One lookup in a worker pod | 4.0 s | 0–4 ms |
+| 5 lookups at once (Node resolves 4 at a time) | 12.0 s | 2 ms |
+| Worker pod start: created → capacity check → worker `ready` | +2.8 s → **+14.8 s** | +1.8 s → **+1.9 s** (3 runs) |
+| Kubernetes Ready vs. worker `ready` | Ready **11.8 s before** the worker could take jobs | Ready 0.14 / 0.20 / 0.57 s **after** (polled every 0.2 s) |
+| Capacity check → `ready`, every pod in a rollout run | 12.0 s, 6–9 `ETIMEDOUT` each | 0.02–0.04 s, 0 `ETIMEDOUT` |
+
+**Rollout rerun** (`DEPLOY_VERSION=v8 scripts/bench-rollout.sh k8s`, 200 at 2/s from 0
+workers, deploy at +30 s, pod logs captured):
+
+| | Morning (before the network change) | DNS delay (follow-up run) | **After the fix** |
+|---|---|---|---|
+| Lost / retried / `verify` | 0 / 2 / pass | 0 / 0 / pass | **0 / 0 / pass** |
+| Verdicts/min | 100.2 | 66.5 | **99.8** |
+| Time to verdict p50 / p95 / max | 19.4 / 31.2 / 105.1 s | 84.5 / 94.6 / 113.4 s | **23.9 / 38.6 / 52.4 s** |
+| Commits in the 30 s after the deploy | 41 | 19 | **56** |
+| Last verdict | +119.3 s | +180.4 s | **+120.1 s** |
+
+Throughput is back to the morning's level (the limit is the sandbox cores and the
+per-test Python start, `Out-of-process measurement`). The morning's two lease takeovers
+remain unexplained and haven't recurred in two runs since (the plan keeps them open).
+`npm test` 211/211.
+

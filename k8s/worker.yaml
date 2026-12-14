@@ -64,6 +64,17 @@ spec:
       # CONTAINER_TIMEOUT_SECONDS + 15 s (src/worker/worker.ts), so Kubernetes never
       # kills a job the worker would still finish. Keep in step with CONTAINER_TIMEOUT_SECONDS.
       terminationGracePeriodSeconds: 50
+      # The node passes the host's resolv.conf search domains into pods, after the cluster
+      # ones. On a network that hands out a search domain, a dotless name (sentinel-1,
+      # postgres) was tried there first and waited for the router's timeout: 4 s per
+      # lookup. ndots doesn't help (a dotless name has fewer dots than any ndots >= 1), so
+      # the pods get the cluster's search domains only. CLUSTER_DNS: the kube-dns service
+      # IP, filled in by scripts/k8s-up.sh.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: [CLUSTER_DNS]
+        searches: [default.svc.cluster.local, svc.cluster.local, cluster.local]
+        options: [{ name: ndots, value: "5" }]
       containers:
         - name: worker
           image: judge-app:k8s # judge-app:k8s-<version>, filled in by scripts/k8s-up.sh
@@ -90,10 +101,11 @@ spec:
             - { name: JOB_DIR, value: /tmp/judge-jobs }
           ports:
             - { name: metrics, containerPort: 9100 }
-          # The metrics port opens only after the capacity check passes and the BullMQ
-          # worker exists (src/worker/worker.ts): Ready = has cores and takes jobs.
+          # /ready answers 200 only after the capacity check has passed and BullMQ's Redis
+          # connection is up, until shutdown starts (src/worker/worker.ts): Ready = has
+          # cores and can take jobs. (The port alone opened ~12 s too early: before Redis.)
           readinessProbe:
-            tcpSocket: { port: metrics }
+            httpGet: { path: /ready, port: metrics }
             periodSeconds: 2
           volumeMounts:
             - { name: docker-sock, mountPath: /var/run/docker.sock }

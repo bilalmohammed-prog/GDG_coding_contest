@@ -59,3 +59,35 @@ describe('zero-initialised series', () => {
     expect(text).toContain('rate_limit_rejections_total{layer="backpressure"} 0');
   });
 });
+
+describe('metrics server /ready (the worker readiness probe)', () => {
+  it('answers 200 only while ready() is true; /metrics is served regardless', async () => {
+    let ready = false;
+    const server = startMetricsServer(0, new Registry(), () => ready);
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    const get = (path: string) => fetch(`http://127.0.0.1:${port}${path}`).then((r) => r.status);
+    try {
+      expect(await get('/ready')).toBe(503); // started, not connected yet
+      expect(await get('/metrics')).toBe(200);
+      ready = true;
+      expect(await get('/ready')).toBe(200);
+      ready = false; // shutdown started
+      expect(await get('/ready')).toBe(503);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('without a ready() function there is no /ready (other services)', async () => {
+    const server = startMetricsServer(0, new Registry());
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      expect((await fetch(`http://127.0.0.1:${port}/ready`)).status).toBe(404);
+    } finally {
+      server.close();
+    }
+  });
+});
+

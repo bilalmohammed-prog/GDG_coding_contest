@@ -74,8 +74,8 @@ async function checkNodeCapacity(): Promise<void> {
   let workerSource;
   if (config.podName) {
     // Kubernetes: count worker pods on this node, draining ones included, and wait for
-    // drains to finish rather than oversubscribe (capacity.ts). Until this passes the
-    // metrics port isn't open, so the pod isn't Ready and a rolling update holds.
+    // drains to finish rather than oversubscribe (capacity.ts). Until this passes (and
+    // BullMQ has connected) /ready isn't 200, so the pod isn't Ready and a rolling update holds.
     workerSource = `pods ${config.workerPodSelector} on node ${config.nodeName || '(any)'}`;
     ({ result } = await waitForCapacity({
       count: async () => rankWorkerPods(await listWorkerPods({
@@ -283,9 +283,16 @@ worker.on('failed', (job, err) => {
 // every reconnect during a Redis failover prints a full stack trace.
 worker.on('error', (err) => log.error({ workerId: WORKER_ID, err: err.message }, 'queue connection error'));
 
-worker.on('ready', () => log.info({ workerId: WORKER_ID, concurrency: config.workerConcurrency, leaseSeconds: config.leaseSeconds, redis: describeRedis() }, 'ready'));
+// Ready (the Kubernetes readiness probe, /ready) only while this worker can take jobs:
+// from BullMQ's `ready` (its Redis connection is up), until shutdown starts. The metrics
+// port itself opens earlier, so Prometheus sees a starting worker too.
+let acceptingJobs = false;
+worker.on('ready', () => {
+  acceptingJobs = true;
+  log.info({ workerId: WORKER_ID, concurrency: config.workerConcurrency, leaseSeconds: config.leaseSeconds, redis: describeRedis() }, 'ready');
+});
 
-const metricsServer = startMetricsServer(config.metricsPort);
+const metricsServer = startMetricsServer(config.metricsPort, undefined, () => acceptingJobs);
 
 // Restart this worker if its fetch loop wedges (src/worker/fetchWatchdog.ts). The
 // waiting count goes through a separate fail-fast connection, so a Redis outage
@@ -311,6 +318,7 @@ if (config.fetchStallSeconds > 0) {
 // For the watchdog, close() may itself hang on the wedged connection: exit after the
 // longest a running job can take. Anything cut short is recovered by lease expiry.
 async function exitAfterClose(code: number, reason: string) {
+  acceptingJobs = false;
   log.info({ reason, workerId: WORKER_ID }, 'shutting down, finishing running jobs');
   // With no job running there's nothing to wait for (a wedged close() would only
   // delay the restart): 5 s. Otherwise the longest a running job can take.

@@ -320,7 +320,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - One submission's trace in Jaeger crosses every service.
 - Screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
 - `README.md` rewritten: what it is, the architecture diagram, how to run it and the numbers.
-- (The screen recording and demo GIF moved to Phase 6 on 2026-12-13, then to their own Phase 7 on 2026-12-14: recorded last, nothing depends on them.)
+- (The screen recording and demo GIF are Phase 7: recorded last, nothing depends on them.)
 
 ---
 
@@ -336,7 +336,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
   - Client-IP fix: Nginx sets `X-Forwarded-For` to `$remote_addr` (`infra/nginx/nginx.conf`), which behind Caddy (or Funnel) is the proxy, so every visitor would share one per-IP bucket. Use Nginx `real_ip` from Caddy and a matching `TRUST_PROXY`; test that two clients get separate buckets.
   - There is no authentication (`user_id` is client-supplied), so lower the public limits and label the page as an open demo, or add a shared demo token.
 - **Open (found by the exit-criteria rerun, 2026-12-14):** 2 of 200 submissions were taken over by lease during a rolling update that overlapped a KEDA scale-up (`docs/benchmarks.md`, "Exit criteria, rerun"); 0 lost, but the cause isn't established. A rerun with every pod's log captured did **not** reproduce it (0 taken over); no pod can claim a job before its `SIGTERM` handler exists. Still open.
-- **Open: pod DNS and readiness** (2026-12-14): on a network with a search domain, each DNS lookup in a pod takes 4–12 s (`ndots:5` tries the host's search domain first), so a new pod needs ~12 s after its capacity check before it judges, while its readiness probe (the metrics port) already passes. Fix: `dnsConfig` `ndots: 1` in `k8s/worker.yaml`, and a readiness check that waits for the worker's `ready`.
+- [x] **Pod DNS and readiness** (2026-12-14, fixed on `fix-k8s-pod-dns` before Phase 7): on a network with a search domain, each DNS lookup in a pod took 4–12 s, so a new pod needed ~12 s after its capacity check before it could judge, while its readiness probe (the metrics port) already passed. `ndots` doesn't help dotless names; the pods now get the cluster's search domains only (`dnsPolicy: None`), and readiness is `/ready`, 200 only while the worker can take jobs. Start-up 14.8 → 1.9 s; rollout rerun 0 lost, 0 retried (`docs/benchmarks.md`).
 - **Second machine: deferred.** Not "one command" with k3d (the cluster lives inside Docker containers): it needs k3s installed directly, networking over Tailscale, and Docker on that machine for the sandbox. The manual Compose route stays in `DEMO.md` Part F.
 ### Exit criteria
 - A rolling worker update mid-load loses 0 submissions and `verify` passes.
@@ -348,7 +348,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 
 ## Phase 7 — Demo recording
 
-Moved out of Phase 6 on 2026-12-14, so Phase 6 could close; recorded last, so it shows the finished system. Nothing depends on it.
+The screen recording and the README GIF. Recorded last, so it shows the finished system; nothing depends on it. Before recording: the pod DNS and readiness fix (`docs/benchmarks.md`, after Phase 6), so the k3d clip shows normal start-up times.
 
 - [ ] **Record the demo:** a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other). Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`) and 4 Compose workers (`scripts/k8s-up.sh --down` first, or scale the k3d workers to 0: only one set of workers at a time), and creates ~660 submissions.
 - [ ] **Cut the GIF:** 60–90 s of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`.

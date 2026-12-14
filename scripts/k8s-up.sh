@@ -63,7 +63,16 @@ docker tag judge-app "$IMAGE"
 k3d image import "$IMAGE" -c "$CLUSTER"
 # The version goes into the manifest (image tag and pod label, which the worker logs as
 # APP_VERSION) as it is applied: a changed version is a rolling update.
-sed -e "s#image: judge-app:k8s .*#image: $IMAGE#" -e "s#version: dev }#version: $VERSION }#" k8s/worker.yaml | kubectl apply -f -
+# The cluster DNS IP for the pods' dnsConfig (k8s/worker.yaml): read, not assumed.
+CLUSTER_DNS=""
+for _ in $(seq 1 60); do
+  CLUSTER_DNS="$(kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)"
+  [[ -n "$CLUSTER_DNS" ]] && break
+  sleep 2
+done
+[[ -n "$CLUSTER_DNS" ]] || { echo "kube-dns service not found" >&2; exit 1; }
+sed -e "s#image: judge-app:k8s .*#image: $IMAGE#" -e "s#version: dev }#version: $VERSION }#" \
+  -e "s#nameservers: \[CLUSTER_DNS\]#nameservers: [$CLUSTER_DNS]#" k8s/worker.yaml | kubectl apply -f -
 kubectl apply -f k8s/keda.yaml
 
 # Prometheus scrapes the pods through the API server (k8s/prometheus.yaml): give it the
