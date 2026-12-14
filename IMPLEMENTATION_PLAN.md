@@ -20,13 +20,14 @@ This is the task-by-task plan for moving the current project to the design in
 | **2. Durability & recovery** | Nothing lost when Redis or a worker fails | Reconciler, Redis Sentinel, first chaos tests, `verify` script | M |
 | **3. Horizontal scale & protection** | Many replicas, fair and protected | Nginx + API ×3 + worker ×N, distributed rate limiter, backpressure, scaling benchmark | M |
 | **4. Event pipeline** | Live, replayable leaderboard | Kafka, Debezium outbox connector, leaderboard service + page, outbox cleanup | L |
-| **5. Observability & demo** | Everything visible and provable | Prometheus, Grafana, OTel/Jaeger, structured logs, full chaos suite, demo mode, recording | M |
-| **6. Stretch** | Public link, autoscaling | Same compose file on a cloud VM; Kubernetes + KEDA | M |
+| **5. Observability & demo** | Everything visible and provable | Prometheus, Grafana, OTel/Jaeger, structured logs, full chaos suite, demo mode | M |
+| **6. Stretch** | Worker rollouts, autoscaling, a harder-to-cheat judge | Workers on local k3d with rolling updates and KEDA; out-of-process measurement (public URL and second machine deferred) | M |
+| **7. Demo recording** | Show the finished system | Full `npm run demo` recording, 60–90 s GIF in the README | S |
 
 Sizes are rough relative effort (S/M/L), not time estimates.
 
 ```
-0 ──► 1 ──► 2 ──► 3 ──► 4 ──► 5 ──► 6
+0 ──► 1 ──► 2 ──► 3 ──► 4 ──► 5 ──► 6 ──► 7
             │           ▲
             └───────────┘  (3 only needs 1–2; 4 only needs 1. If you want
                             the events work sooner, 4 can run in parallel with 2–3.)
@@ -319,7 +320,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - One submission's trace in Jaeger crosses every service.
 - Screenshots and the resume numbers table (`DEMO.md` Part E) filled in.
 - `README.md` rewritten: what it is, the architecture diagram, how to run it and the numbers.
-- (The screen recording and demo GIF moved to Phase 6 on 2026-12-13: recorded later, nothing depends on them.)
+- (The screen recording and demo GIF moved to Phase 6 on 2026-12-13, then to their own Phase 7 on 2026-12-14: recorded last, nothing depends on them.)
 
 ---
 
@@ -328,14 +329,32 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 - **Kubernetes (local k3d):** the **workers only** in a single-node k3d cluster, pointed at the Compose Postgres, Redis and Kafka (the reconciler is a singleton by design, and KEDA needs Prometheus to keep scraping its `queue_jobs`; stateful services on Kubernetes would need operators and prove nothing new). Sandboxes: the k3d nodes get the host's Docker socket, a **local-only** choice (production would need a privileged Docker-in-Docker sidecar, a Job per submission, or another sandbox runtime); the sandbox flags are unchanged.
   - [x] **Rolling worker update under load** (first): `RollingUpdate` replacing one worker at a time, each draining its running jobs on `SIGTERM`. `terminationGracePeriodSeconds` just above the worker's own forced exit (`CONTAINER_TIMEOUT_SECONDS` + 15 s, `src/worker/worker.ts`), so Kubernetes never kills a job the worker would still finish. Measured: deploy a new worker version mid-load, 0 lost submissions, size of the throughput dip, `npm run verify` passes. (Compose could do this with a script; here it's built in and declarative.) **Done:** demoed as a real hotfix (v1 → v2, the version-skew fix: a worker that doesn't know a problem retries instead of committing `RUNTIME_ERROR`), 200/200, 0 lost; 9 comparison runs with Compose `--force-recreate` (no measurable difference at this load: Kubernetes is declarative, not faster). Version label in logs and pods. Pod workers' metrics reach Prometheus through the API server's pod proxy (`k8s/prometheus.yaml`); Grafana has a Kubernetes row (jobs/sec by version, pods vs. KEDA target).
   - [x] **KEDA, surviving worker churn** (second): Prometheus scaler on the reconciler's `queue_jobs` gauge, summing `waiting + prioritized + active + delayed` (active, so it never scales to zero mid-job; delayed, for backoff and lease-wait retries). Reads BullMQ's counts, not its Redis keys, which change between versions. Use `max` if more than one reconciler reports, and set a fallback replica count for when Prometheus is down. Range 0 to the core cap. Presented as surviving workers appearing and disappearing mid-burst, not as saving resources. Measured with a burst test plus `npm run verify`. **Done** (`k8s/keda.yaml`, `scripts/bench-keda.sh`): 0 → 4 workers in 11 s; natural load (burst, 2/s) only removed idle workers, so churn was forced (maximum 4 → 2 → 4 mid-burst): busy pods drained up to ~26 s, 0 lost, 0 retried, `verify` pass. Fallback configured, not tested.
-- [x] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change. **Done** (`src/worker/driver.py.ts`, §3.6 rule 4): a trusted, non-dumpable parent runs each test in a fresh child; CPU time and limits from the kernel; tests on stdin, only the child's own input; files and IPC wiped between tests; a nonce marks the real result. Time-limit dodging, fake output, reading other tests and caching between tests are closed; the opcode count is harder to forge but not tamper-proof (audit hook; known limit §4.7). 10 adversarial tests. Parity on 751 stored programs: 751/751 same verdict and score (`docs/benchmarks.md`); +33% sandbox time per submission.
+- [x] **Out-of-process measurement:** run contestant code in a child process traced/measured by the driver, so submitted code can't disable the opcode counter or fake output (`ARCHITECTURE.md` §4.7). Needs its own parity check, since opcode counts change. **Done** (`src/worker/driver.py.ts`, §3.6 rule 4): a trusted, non-dumpable parent runs each test in a fresh child; CPU time and limits from the kernel; tests on stdin, only the child's own input; files and IPC wiped between tests; a nonce marks the real result. Time-limit dodging, fake output, reading other tests and caching between tests are closed; the opcode count is harder to forge but not tamper-proof (audit hook; known limit §4.7). 12 adversarial tests. Parity on 751 stored programs: 751/751 same verdict and score (`docs/benchmarks.md`); +33% sandbox time per submission.
 - **Public URL: deferred** (decided 2026-12-13). Not needed locally. If revived:
   - Host: Oracle Cloud Always Free Ampere A1 (ARM: check every image for arm64; opcode counts don't change by CPU). If out of capacity: a quieter home region, a smaller shape, a retry script, or pay-as-you-go with a $1 budget alert. Fallback: Tailscale Funnel from the laptop.
   - A `deploy/docker-compose.public.yml` override publishing only Caddy (80/443): Docker's iptables rules bypass `ufw`, so the published Postgres/Redis ports would face the internet.
   - Client-IP fix: Nginx sets `X-Forwarded-For` to `$remote_addr` (`infra/nginx/nginx.conf`), which behind Caddy (or Funnel) is the proxy, so every visitor would share one per-IP bucket. Use Nginx `real_ip` from Caddy and a matching `TRUST_PROXY`; test that two clients get separate buckets.
   - There is no authentication (`user_id` is client-supplied), so lower the public limits and label the page as an open demo, or add a shared demo token.
+- **Open (found by the exit-criteria rerun, 2026-12-14):** 2 of 200 submissions were taken over by lease during a rolling update that overlapped a KEDA scale-up (`docs/benchmarks.md`, "Exit criteria, rerun"); 0 lost, but the cause isn't established. Rerun with every worker pod's log captured (`kubectl logs -f` per pod) to explain it. Also seen: a new pod's first Redis connections time out once (~12 s before it judges).
 - **Second machine: deferred.** Not "one command" with k3d (the cluster lives inside Docker containers): it needs k3s installed directly, networking over Tailscale, and Docker on that machine for the sandbox. The manual Compose route stays in `DEMO.md` Part F.
-- [ ] **Demo recording, last (moved from Phase 5's exit criteria):** after every other Phase 6 task, so the recording shows the finished system. Record a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other), cut a 60–90 s GIF of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`. Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`, 4 workers) and creates ~660 submissions.
+### Exit criteria
+- A rolling worker update mid-load loses 0 submissions and `verify` passes.
+- Workers scale on queue depth (from 0, and back) without losing jobs, including when busy workers are removed mid-load; `verify` passes.
+- Out-of-process measurement: an adversarial test for each attack, and the parity check over the stored programs gives the same verdict and score.
+- Numbers in `docs/benchmarks.md`; `ARCHITECTURE.md` and the diagram match what was built.
+
+---
+
+## Phase 7 — Demo recording
+
+Moved out of Phase 6 on 2026-12-14, so Phase 6 could close; recorded last, so it shows the finished system. Nothing depends on it.
+
+- [ ] **Record the demo:** a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other). Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`) and 4 Compose workers (`scripts/k8s-up.sh --down` first, or scale the k3d workers to 0: only one set of workers at a time), and creates ~660 submissions.
+- [ ] **Cut the GIF:** 60–90 s of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`.
+- [ ] Optional: a short clip of `DEMO.md` Step 9 (the Kubernetes hotfix rollout, with Grafana's Kubernetes row).
+
+### Exit criteria
+- `docs/img/demo.gif` shown in `README.md`; the recorded run's `verify` passes, and its numbers are in `docs/benchmarks.md`.
 
 ---
 

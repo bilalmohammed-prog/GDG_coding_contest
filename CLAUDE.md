@@ -55,6 +55,7 @@ Ports, container names, credentials and every env var: `LOCAL_SETUP.md`.
 docker compose up -d --build                         # whole stack
 WORKER_CONCURRENCY=2 docker compose up -d --scale api=3 --scale worker=4  # replicas (Phase 3+; 4 x 2 sandboxes = 8 physical cores, extra workers refuse to start)
 docker compose logs -f worker
+scripts/k8s-up.sh v<N>                               # Phase 6+: workers on local k3d (builds, then rolls out); --down to remove
 docker compose exec postgres psql -U postgres        # inspect the DB
 npm test                                             # unit + integration tests
 npm run verify                                       # correctness checks after a load run (Phase 1+)

@@ -187,7 +187,7 @@ Read only through `src/shared/config.ts`. The defaults there are for running on 
 | `ALLOW_CPU_OVERSUBSCRIPTION` | `0` | `${ALLOW_CPU_OVERSUBSCRIPTION:-0}` | **Benchmarks only.** Start even with more sandboxes than physical cores (warns). Needed to repeat the Phase 0–3 runs at 10 per worker |
 | `LEASE_SECONDS` | `90` | | Claim lease. The worker refuses to start unless it exceeds `CONTAINER_TIMEOUT_SECONDS` + 15 |
 | `FETCH_STALL_SECONDS` | `30` | | Fetch watchdog: a worker with a free slot that starts no job for this long while jobs wait exits, and Docker restarts it (Redis-failover wedge, `src/worker/fetchWatchdog.ts`). `0` turns it off |
-| `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit, enforced in the sandbox (`ITIMER_PROF` + `getrusage`; `RLIMIT_CPU` caps the whole run) |
+| `TEST_CPU_LIMIT_MS` | `1500` | | Per-test-case CPU time limit. The sandbox's parent measures each test's child process (`RUSAGE_CHILDREN`) and sets its `RLIMIT_CPU` to 1.2× this, rounded up to a second |
 | `CONTAINER_TIMEOUT_SECONDS` | `30` | `${CONTAINER_TIMEOUT_SECONDS:-30}` | Whole-sandbox limit (`timeout`) |
 | `JOB_DIR` | `/tmp/judge-jobs` | `/tmp/judge-jobs` | Job files; same absolute path on host and worker |
 | `JUDGE_IMAGE` | `contest-judge` | | Sandbox image name |

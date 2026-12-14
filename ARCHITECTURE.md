@@ -35,10 +35,11 @@ handles.
 - Solid arrows are the normal path of a submission, numbered ①–⑧ in order.
 - The dotted arrows ⑨ are the recovery path: the reconciler queries Postgres for submissions stuck in `PENDING`, or in `RUNNING` with an expired claim, and puts them back on the queue. "Stuck" means older than the lease (90 s, longer than any judge run) plus a 30 s grace period, so slow jobs are never re-queued.
 - "×N" means several identical replicas.
-- Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events.
+- Colours mark the layer: **purple** = entry, **blue** = storage, **orange** = processing, **green** = events, **grey** = observability.
+- **Workers run in Docker Compose, or as Kubernetes pods on a local k3d cluster** (Phase 6). On Kubernetes, a new worker version is a rolling update, one pod at a time, each draining its jobs first, and KEDA scales the pods from 0 to 4 on the queue depth the reconciler reports to Prometheus (§3.6, Autoscaling; §7.3). Either way each submission gets one Docker sandbox, in which a trusted parent runs every test in a fresh child process and measures it from outside (§3.6 rule 4).
 - **Workers never talk to Kafka directly.** They write the result *and* the event to Postgres in one transaction. Debezium reads the committed event from Postgres's change log (the write-ahead log, WAL) and publishes it (§3.8).
 - **Debezium is only on the events path, never on the judging path.** If it's down, judging continues and only the leaderboard lags. §6.1 explains why it isn't used to feed the job queue.
-- Monitoring is left out to keep the diagram readable: every service sends metrics to Prometheus (Grafana dashboards) and traces to Jaeger (see §3.11).
+- Observability is on no judging path: every service sends metrics to Prometheus (Grafana dashboards) and traces to Jaeger (§3.11). Prometheus is on one control path, KEDA's scaling: if it (or the reconciler's gauge) is down, KEDA falls back to 4 workers after 3 failed checks.
 
 <details>
 <summary>Mermaid source (also in <code>docs/architecture.mmd</code>)</summary>
@@ -57,7 +58,8 @@ flowchart TB
     REC -. "⑨ query stale rows<br/>(old PENDING, lease + grace expired)" .-> PG
     REC -. "re-enqueue" .-> Q
 
-    Q -- "④ pull job" --> W["Workers ×N<br/>Docker sandboxes"]
+    Q -- "④ pull job" --> W["Workers ×N<br/><i>Docker Compose containers, or<br/>Kubernetes pods (local k3d cluster)</i>"]
+    W -- "run" --> SB["Docker sandbox, one per submission<br/>trusted parent: CPU time, limits, checks<br/>→ fresh child process per test"]
     W -- "⑤ claim (RUNNING)<br/>⑥ commit result + event<br/>(one transaction)" --> PG
     PG -- "⑦ change log (WAL)" --> DBZ["Debezium<br/>outbox connector<br/><i>Kafka Connect</i>"]
     DBZ -- "publish" --> K[["Kafka<br/>submission.judged"]]
@@ -67,14 +69,26 @@ flowchart TB
     LS -- "ZADD GT" --> Q
     LS -- "live updates" --> V["Contestants' browsers"]
 
+    KEDA["Kubernetes (local k3d)<br/><i>rolling updates: one pod at a time<br/>KEDA: 0–4 pods on queue depth</i>"]
+    W -. "managed by" .- KEDA
+
+    subgraph OBS["Observability: watches everything, on no judging path"]
+        PROM["Prometheus<br/><i>scrapes every /metrics: Compose replicas<br/>via Docker, Kubernetes pods via the API server</i>"]
+        GRAF["Grafana<br/>demo dashboard"]
+        JAE["Jaeger<br/><i>one trace per submission:<br/>API → worker → outbox → Kafka → leaderboard</i>"]
+        PROM --> GRAF
+    end
+
     classDef entry fill:#f3e8ff,stroke:#9333ea,color:#1f1f1f
     classDef store fill:#e0f2fe,stroke:#0284c7,color:#1f1f1f
     classDef proc fill:#ffedd5,stroke:#ea580c,color:#1f1f1f
     classDef events fill:#dcfce7,stroke:#16a34a,color:#1f1f1f
+    classDef obs fill:#f1f5f9,stroke:#64748b,color:#1f1f1f
     class NG,API entry
     class PG,Q store
-    class W,REC,DBZ proc
+    class W,SB,REC,DBZ,KEDA proc
     class K,LS,AN,V events
+    class PROM,GRAF,JAE obs
 ```
 
 </details>
@@ -353,7 +367,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
      Only the parent knows the tests. The worker sends them on stdin (`docker run -i`, no tests file), and each child gets only its own test's arguments; expected answers never enter the sandbox (the worker checks outputs). Each child is a new interpreter (exec'd, not a fork, so it inherits no memory). After each test the parent kills the child's process group and wipes `/tmp`, `/dev/shm` and SysV IPC, so no state carries over. The parent is non-dumpable (`PR_SET_DUMPABLE = 0`): a child, running as the same user, can't open its `/proc/<pid>/fd`, `mem` or `environ`. A per-run nonce from the worker marks the parent's one result line, so a child that reaches the container's stdout another way can't forge it; any extra stdout line fails the run.
 
-     **The opcode count is still measured in the child**, because counting opcodes means tracing the interpreter that runs the code. The child is hardened, not tamper-proof: the tracer is installed before the contestant's code, keeps its state where an audit event guards it, and counts with an `itertools.count`. An audit hook (which can't be removed) refuses `sys.settrace`/`setprofile`, reaching frames (`sys._getframe`, `tb_frame`, `gi_frame`, `gc.get_objects`), rewriting functions' `__code__`/`__defaults__`, `ctypes` and the CPython test modules, opening `/proc` and `/dev`, symlinks, `exec` and signals. Results carry a per-test token the child's code can't read, and a passing test that counted 0 opcodes is rejected. *Why this split, and what is still forgeable:* see "Out-of-process measurement" below.
+     **The opcode count is still measured in the child**, because counting opcodes means tracing the interpreter that runs the code. The child is hardened, not tamper-proof: the tracer is installed before the contestant's code, keeps its state where an audit event guards it, and counts with an `itertools.count`. An audit hook (which can't be removed) refuses `sys.settrace`/`setprofile`, reaching frames (`sys._getframe`, `tb_frame`, `gi_frame`, `gc.get_objects`; `_getframe` fails with `ValueError`, which `namedtuple`, `enum` and `typing` already handle), replacing the tracer's or the hook's `__code__`/`__defaults__` (the hook itself is unreachable: no global name, and hooks can't be listed), `ctypes` and the CPython test modules, opening `/proc` and `/dev`, symlinks, `exec` and signals. Results carry a per-test token the child's code can't read, and a passing test that counted 0 opcodes is rejected. *Why this split, and what is still forgeable:* see "Out-of-process measurement" below.
 
      The container's `timeout` stays as the whole-run backstop.
 
@@ -380,7 +394,7 @@ Kafka is used where it fits: fan-out of result events (§3.7).
 
 5. **Graceful shutdown.** On `SIGTERM`, the worker calls `await worker.close()` so containers already running finish before the node scales down.
 
-**Autoscaling:** The number of workers scales with queue depth: KEDA's Prometheus scaler on Kubernetes (Phase 6), reading the reconciler's `queue_jobs` gauge for waiting + prioritized + active + delayed jobs, or a simple script with Docker Compose. Counting active jobs keeps it from scaling to zero mid-job; reading BullMQ's counts instead of its Redis keys keeps it independent of BullMQ's key layout. The pod grace period exceeds the worker's own forced exit (container timeout + 15 s), so a scale-down drains jobs instead of killing them.
+**Autoscaling:** The number of workers scales with queue depth: KEDA's Prometheus scaler on Kubernetes (Phase 6, `k8s/keda.yaml`: 0–4 workers, threshold 4 jobs per worker, fallback 4), reading the reconciler's `queue_jobs` gauge for waiting + prioritized + active + delayed jobs. With Docker Compose, workers are scaled by hand (`--scale worker=N`). Counting active jobs keeps it from scaling to zero mid-job; reading BullMQ's counts instead of its Redis keys keeps it independent of BullMQ's key layout. The pod grace period exceeds the worker's own forced exit (container timeout + 15 s), so a scale-down drains jobs instead of killing them.
 
 ---
 
@@ -710,7 +724,7 @@ docker compose up -d --scale api=3 --scale worker=4
 | Vercel (API) | `api` ×3 behind `nginx` |
 | Upstash Redis | `redis-primary` + 2 replicas + 3 Sentinels |
 | Supabase Postgres | `postgres:16` with `wal_level=logical`, data on a named volume |
-| PM2 | Docker Compose `--scale` |
+| PM2 | Docker Compose `--scale`, or workers on a local k3d cluster with KEDA (Phase 6, §7.3) |
 | — (new) | `migrate` (one-shot: applies `migrations/`, then exits; `api` and `worker` wait for it) and `judge-image` (build-only: builds the sandbox image) |
 | — (new) | `kafka` (KRaft mode, no ZooKeeper), `kafka-connect` (Debezium), `leaderboard`, `reconciler`, `prometheus`, `grafana`, `jaeger` |
 
@@ -784,4 +798,5 @@ The task-by-task plan, with exit criteria for each phase, is in [`IMPLEMENTATION
 | 3. Scale | Nginx + N APIs + N workers, distributed rate limiter, backpressure, scaling benchmark | Throughput scales with worker count; limits hold across replicas |
 | 4. Events | Kafka, Debezium outbox connector, leaderboard service with packed rank value, WebSocket push | Stopping Kafka or Debezium loses 0 events; leaderboard rebuilds correctly |
 | 5. Operations & demo | Prometheus, Grafana, OTel tracing, structured logs, chaos suite, `verify` script, demo mode | The `DEMO.md` rehearsal passes; end-to-end trace for one submission |
-| 6. Stretch | Kubernetes (local k3d) + KEDA, out-of-process measurement, demo recording; public URL deferred | Rolling worker update mid-load loses 0 submissions; workers scale on queue depth without losing jobs |
+| 6. Stretch | Kubernetes (local k3d) + KEDA for the workers, out-of-process measurement; public URL and second machine deferred | Rolling worker update mid-load loses 0 submissions; workers scale on queue depth without losing jobs; same verdicts and scores after the driver rewrite |
+| 7. Demo recording | Full `npm run demo` recording and README GIF | The GIF is in the README; the recorded run's `verify` passes |

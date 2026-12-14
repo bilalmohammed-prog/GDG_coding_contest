@@ -218,11 +218,13 @@ docker exec judge-worker-1 tc qdisc del dev eth0 root
 ### Step 9 (optional, Phase 6) — Hotfix mid-load with Kubernetes (2 min)
 
 Needs the workers on the local k3d cluster, on v1 (`scripts/k8s-up.sh v1`; it stops the
-Compose workers). Load running as usual. Second terminal:
+Compose workers). `k8s-up.sh` builds the image from the working tree, so check out the
+code to deploy before each command (for the recorded hotfix: v1 = `f003046^`, before the
+version-skew fix; v2 = `f003046` or later). Load running as usual. Second terminal:
 
 ```bash
 kubectl get pods -L version -w         # leave it on screen
-scripts/k8s-up.sh v2                   # build first: docker compose build worker
+scripts/k8s-up.sh v2                   # builds the working tree, then rolls it out
 ```
 
 **Show:** pods replaced one at a time (and the Grafana panels below). A v1 pod goes `Terminating` and finishes its
