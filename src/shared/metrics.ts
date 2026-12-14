@@ -181,8 +181,15 @@ export async function metricsText(reg: Registry = registry): Promise<{ contentTy
 }
 
 /** A bare HTTP server for services that have no HTTP port of their own. */
-export function startMetricsServer(port: number, reg: Registry = registry): http.Server {
+// `ready`, when given, also serves /ready: 200 while it returns true, 503 otherwise. The
+// worker uses it as its Kubernetes readiness probe: ready only while it can take jobs.
+export function startMetricsServer(port: number, reg: Registry = registry, ready?: () => boolean): http.Server {
   const server = http.createServer((req, res) => {
+    if (ready && req.url === '/ready') {
+      const ok = ready();
+      res.writeHead(ok ? 200 : 503).end(ok ? 'ready\n' : 'not ready\n');
+      return;
+    }
     if (req.url !== '/metrics') {
       res.writeHead(404).end();
       return;
