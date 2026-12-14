@@ -152,7 +152,7 @@ Dockerfile.judge
 - [x] Graceful shutdown: `SIGTERM` → `await worker.close()`.
 
 **1.4 Deterministic judging** (§3.6 rule 4)
-- [x] Per-test time limit uses CPU time: `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork, a 6 s per-test wall limit for code that sleeps; replacing `signal.alarm`. Verdicts are the same on identical nodes (CPU time varies with core speed); `SANDBOX_CPUSET` pins sandboxes for local benchmarks only. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
+- [x] Per-test time limit uses CPU time (as built in Phase 1; since Phase 6 the limits are set on a child process per test and measured from outside it, `ARCHITECTURE.md` §3.6 rule 4): `ITIMER_PROF` at 1.2× the limit as the stop, the `getrusage` CPU delta against the exact limit as the verdict, `RLIMIT_CPU` as the whole-run cap, `RLIMIT_NPROC = 0` with a non-root sandbox user to block fork, a 6 s per-test wall limit for code that sleeps; replacing `signal.alarm`. Verdicts are the same on identical nodes (CPU time varies with core speed); `SANDBOX_CPUSET` pins sandboxes for local benchmarks only. Keep the outer container `timeout` as the wall-clock backstop. (Phase 0 parity run already caught a load-dependent TLE: `docs/benchmarks.md`, Phase 0 parity, note 1.)
 - [x] Judge image pinned by digest (done in 0.4); record the digest in config (`JUDGE_IMAGE_ID`, checked at worker start-up).
 
 **1.5 Tests**
@@ -348,7 +348,7 @@ Met: run at `/finish-phase 3` and again on the final code (`docs/benchmarks.md`,
 
 ## Phase 7 — Demo recording
 
-The screen recording and the README GIF. Recorded last, so it shows the finished system; nothing depends on it. Before recording: the pod DNS and readiness fix (`docs/benchmarks.md`, after Phase 6), so the k3d clip shows normal start-up times.
+The screen recording and the README GIF. Recorded last, so it shows the finished system; nothing depends on it. Starts from `main` after `v0.6` and the pod DNS and readiness fix.
 
 - [ ] **Record the demo:** a full `npm run demo` (`DEMO.md` Part E: Grafana on one half of the screen, the chaos terminal on the other). Needs the demo timings (`COMPOSE_ENV_FILES=.env,.env.demo`) and 4 Compose workers (`scripts/k8s-up.sh --down` first, or scale the k3d workers to 0: only one set of workers at a time), and creates ~660 submissions.
 - [ ] **Cut the GIF:** 60–90 s of Steps 1, 3, 6 and Part D to `docs/img/demo.gif`, and uncomment its line near the top of `README.md`.
